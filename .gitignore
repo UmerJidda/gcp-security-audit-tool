@@ -4,3 +4,11 @@ __pycache__/
 *.json
 .env
 venv/
+.venv/
+.pytest_cache/
+
+# test baselines/fixtures are synthetic and must be tracked
+!tests/baseline/*.json
+
+# the synthetic sample workbook is tracked
+!samples/*.xlsx

@@ -1,0 +1,704 @@
+{
+ "IAM": [
+  [
+   "S.No",
+   "Project",
+   "Principal",
+   "Member Type",
+   "Role",
+   "Scope",
+   "Condition",
+   "Severity",
+   "Status",
+   "Comment",
+   "Customer Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "user:alice@example.com",
+   "user",
+   "roles/owner",
+   "Project",
+   "No",
+   "HIGH",
+   "FAIL",
+   "Privileged role assigned"
+  ],
+  [
+   2,
+   "proj-a",
+   "serviceAccount:ci@proj-a.iam.gserviceaccount.com",
+   "serviceAccount",
+   "roles/editor",
+   "Project",
+   "No",
+   "HIGH",
+   "FAIL",
+   "Privileged role assigned"
+  ],
+  [
+   3,
+   "proj-a",
+   "group:auditors@example.com",
+   "group",
+   "roles/viewer",
+   "Project",
+   "No",
+   "LOW",
+   "PASS"
+  ],
+  [
+   4,
+   "proj-a",
+   "allUsers",
+   "allUsers",
+   "roles/storage.objectViewer",
+   "Project",
+   "No",
+   "CRITICAL",
+   "FAIL",
+   "Public IAM access"
+  ],
+  [
+   1,
+   "proj-b",
+   "user:bob@example.com",
+   "user",
+   "roles/viewer",
+   "Project",
+   "No",
+   "LOW",
+   "PASS"
+  ],
+  [
+   2,
+   "proj-b",
+   "allAuthenticatedUsers",
+   "allAuthenticatedUsers",
+   "roles/pubsub.viewer",
+   "Project",
+   "No",
+   "CRITICAL",
+   "FAIL",
+   "Public IAM access"
+  ],
+  [
+   3,
+   "proj-b",
+   "user:carol@example.com",
+   "user",
+   "roles/compute.viewer",
+   "Project",
+   "No",
+   "LOW",
+   "PASS"
+  ]
+ ],
+ "Compute Engine": [
+  [
+   "S.No",
+   "Project",
+   "Instance Name",
+   "Instance ID",
+   "Machine Type",
+   "Zone",
+   "Status",
+   "Public IP",
+   "Service Account",
+   "Shielded VM",
+   "OS Login",
+   "Deletion Protection",
+   "Creation Time",
+   "SSH Keys",
+   "Severity",
+   "Status",
+   "Comment",
+   "Customer Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "vm-public",
+   1009,
+   "e2-small",
+   "us-central1-a",
+   "RUNNING",
+   "34.1.1.1",
+   "-",
+   false,
+   "-",
+   false,
+   "2023-05-06T07:08:09.000-07:00",
+   "-",
+   "HIGH",
+   "FAIL",
+   "VM has a public IP and is exposed to the internet"
+  ],
+  [
+   2,
+   "proj-a",
+   "vm-private",
+   1010,
+   "e2-small",
+   "us-central1-a",
+   "RUNNING",
+   "-",
+   "-",
+   false,
+   "-",
+   false,
+   "2023-05-06T07:08:09.000-07:00",
+   "-",
+   "LOW",
+   "PASS"
+  ],
+  [
+   1,
+   "proj-b",
+   "vm-b",
+   1004,
+   "e2-small",
+   "us-central1-a",
+   "RUNNING",
+   "-",
+   "-",
+   false,
+   "-",
+   false,
+   "2023-05-06T07:08:09.000-07:00",
+   "-",
+   "LOW",
+   "PASS"
+  ]
+ ],
+ "VPC Networking": [
+  [
+   "S.No",
+   "Project",
+   "Network",
+   "Subnet",
+   "Region",
+   "CIDR",
+   "Private Access",
+   "Flow Logs",
+   "Firewall Count",
+   "Severity",
+   "Status",
+   "Comment",
+   "Customer Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "default",
+   "-",
+   "-",
+   "-",
+   "-",
+   "-",
+   "-",
+   "LOW",
+   "PASS",
+   "Review VPC"
+  ],
+  [
+   2,
+   "proj-a",
+   "custom-net",
+   "-",
+   "-",
+   "-",
+   "-",
+   "-",
+   "-",
+   "LOW",
+   "PASS",
+   "Review VPC"
+  ],
+  [
+   1,
+   "proj-b",
+   "default",
+   "-",
+   "-",
+   "-",
+   "-",
+   "-",
+   "-",
+   "LOW",
+   "PASS",
+   "Review VPC"
+  ],
+  [
+   2,
+   "proj-b",
+   "custom-net",
+   "-",
+   "-",
+   "-",
+   "-",
+   "-",
+   "-",
+   "LOW",
+   "PASS",
+   "Review VPC"
+  ]
+ ],
+ "Cloud Storage": [
+  [
+   "S.No",
+   "Project",
+   "Bucket",
+   "Location Type",
+   "Location",
+   "Created",
+   "Class",
+   "Public",
+   "Access",
+   "Protection",
+   "Retention",
+   "Uniform Access",
+   "Versioning",
+   "Logging",
+   "Encryption",
+   "Severity",
+   "Status",
+   "Comment",
+   "Customer Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "a-public",
+   "-",
+   "US",
+   "2023-01-02 03:04:05",
+   "STANDARD",
+   false,
+   "IAM",
+   "-",
+   "-",
+   false,
+   false,
+   "-",
+   "-",
+   "CRITICAL",
+   "FAIL",
+   "Bucket allows public access"
+  ],
+  [
+   2,
+   "proj-a",
+   "a-private",
+   "-",
+   "US",
+   "2023-01-02 03:04:05",
+   "STANDARD",
+   false,
+   "IAM",
+   "-",
+   "-",
+   false,
+   false,
+   "-",
+   "-",
+   "LOW",
+   "PASS"
+  ],
+  [
+   1,
+   "proj-b",
+   "b-authd",
+   "-",
+   "US",
+   "2023-01-02 03:04:05",
+   "STANDARD",
+   false,
+   "IAM",
+   "-",
+   "-",
+   false,
+   false,
+   "-",
+   "-",
+   "LOW",
+   "PASS"
+  ]
+ ],
+ "GKE": [
+  [
+   "S.No",
+   "Project",
+   "Cluster Name",
+   "Location",
+   "Status",
+   "Fleet",
+   "Nodes",
+   "vCPU",
+   "Memory",
+   "Version",
+   "Private",
+   "Network Policy",
+   "Workload Identity",
+   "Node Count",
+   "Cluster Status",
+   "Severity",
+   "Status",
+   "Comment",
+   "Customer Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "gke-1",
+   "us-central1",
+   "RUNNING",
+   "-",
+   3,
+   "-",
+   "-",
+   "1.29.1-gke.100",
+   false,
+   false,
+   "-",
+   3,
+   "RUNNING",
+   "LOW",
+   "PASS",
+   "Cluster review"
+  ],
+  [
+   1,
+   "proj-b",
+   "gke-open",
+   "us-central1",
+   "RUNNING",
+   "-",
+   3,
+   "-",
+   "-",
+   "1.29.1-gke.100",
+   false,
+   false,
+   "-",
+   3,
+   "RUNNING",
+   "LOW",
+   "PASS",
+   "Cluster review"
+  ]
+ ],
+ "Load Balancers": [
+  [
+   "S.No",
+   "Project",
+   "Name",
+   "Type",
+   "IP",
+   "Protocol",
+   "Backend",
+   "Region",
+   "Severity",
+   "Status",
+   "Comment",
+   "Customer Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "lb-ext",
+   "EXTERNAL",
+   "-",
+   "-",
+   "bs1",
+   "us-central1",
+   "MEDIUM",
+   "PASS",
+   "Externally accessible load balancer detected"
+  ],
+  [
+   2,
+   "proj-a",
+   "lb-int",
+   "INTERNAL",
+   "-",
+   "-",
+   "bs2",
+   "us-central1",
+   "LOW",
+   "PASS"
+  ]
+ ],
+ "Logging & Monitoring": [
+  [
+   "S.No",
+   "Project",
+   "Service",
+   "Status",
+   "Result",
+   "Severity",
+   "Comment",
+   "Customer Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "Cloud Logging",
+   "Enabled",
+   "PASS",
+   "LOW"
+  ],
+  [
+   2,
+   "proj-a",
+   "Cloud Monitoring",
+   "Enabled",
+   "PASS",
+   "LOW"
+  ],
+  [
+   1,
+   "proj-b",
+   "Cloud Logging",
+   "Enabled",
+   "PASS",
+   "LOW"
+  ],
+  [
+   2,
+   "proj-b",
+   "Cloud Monitoring",
+   "Disabled",
+   "FAIL",
+   "LOW"
+  ]
+ ],
+ "Other Services": [
+  [
+   "Cloud Functions"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Name",
+   "Region",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   "No findings"
+  ],
+  [],
+  [
+   "Cloud Run"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Service",
+   "URL",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "svc-open",
+   "https://svc-open.a.run.app",
+   "HIGH",
+   "FAIL",
+   "Cloud Run service allows public ingress"
+  ],
+  [
+   2,
+   "proj-a",
+   "svc-internal",
+   "https://svc-internal.a.run.app",
+   "LOW",
+   "PASS"
+  ],
+  [],
+  [
+   "BigQuery"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Dataset",
+   "Region",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "ds1",
+   "-",
+   "LOW",
+   "PASS",
+   "Dataset review"
+  ],
+  [],
+  [
+   "Pub/Sub"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Topic",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "t1",
+   "LOW",
+   "PASS",
+   "Topic review"
+  ],
+  [],
+  [
+   "Secret Manager"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Secret",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "s1",
+   "LOW",
+   "PASS",
+   "Secret review"
+  ],
+  [],
+  [
+   "Artifact Registry"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Repository",
+   "Format",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "repo1",
+   "DOCKER",
+   "us-central1",
+   "LOW",
+   "PASS",
+   "Repository review"
+  ],
+  [],
+  [
+   "Cloud DNS"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Zone",
+   "DNS Name",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "zone1",
+   "example.com.",
+   "LOW",
+   "PASS",
+   "DNS review"
+  ],
+  [],
+  [
+   "Scheduler"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Job",
+   "Schedule",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "job1",
+   "us-central1",
+   "0 * * * *",
+   "LOW",
+   "PASS",
+   "Scheduler job review"
+  ],
+  [],
+  [
+   "Cloud Tasks"
+  ],
+  [
+   "------------------------------------------------------------"
+  ],
+  [
+   "S.No",
+   "Project",
+   "Queue",
+   "State",
+   "Severity",
+   "Status",
+   "Comment"
+  ],
+  [
+   1,
+   "proj-a",
+   "q1",
+   "us-central1",
+   "RUNNING",
+   "LOW",
+   "PASS",
+   "Queue review"
+  ]
+ ]
+}
