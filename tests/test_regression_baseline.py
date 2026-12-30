@@ -66,11 +66,12 @@ def test_sheet_names_and_order_unchanged(run_scan, data):
     legacy = list(BASELINE)
     assert set(legacy) <= set(new)                  # every original sheet still exists under its original name
     # Phase 3.5 order: summaries first, then the technical sheets grouped by area
+    # Phase 4 adds Firewall Policies, Cloud SQL, GKE Node Pools and Org Policies next to their siblings
     assert list(new) == ["Executive Summary", "Scan Summary", "Findings",
                          "IAM", "IAM Principals", "Service Accounts", "SA Keys",
-                         "VPC Networking", "Firewall Rules", "Subnets", "Load Balancers",
-                         "Compute Engine", "Disks", "Snapshots & Images", "Cloud Storage",
-                         "GKE", "Logging & Monitoring", "Other Services"]
+                         "VPC Networking", "Firewall Rules", "Firewall Policies", "Subnets", "Load Balancers",
+                         "Compute Engine", "Disks", "Snapshots & Images", "Cloud Storage", "Cloud SQL",
+                         "GKE", "GKE Node Pools", "Logging & Monitoring", "Org Policies", "Other Services"]
 
 
 @pytest.mark.parametrize("sheet", list(ALLOWED))
@@ -78,6 +79,10 @@ def test_top_level_sheet_layout_and_stable_columns(run_scan, data, sheet, scanne
     new, _ = run_scan(data)
     new = jsonable(new)
     old = BASELINE[sheet]
+    if sheet == "GKE":
+        # Phase 4 appends cluster columns after Customer Comment; the original 19 keep their names and positions
+        assert new[sheet][0][:len(old[0])] == old[0] and len(new[sheet][0]) == len(old[0]) + 13
+        new[sheet] = [r[:len(old[0])] for r in new[sheet]]
     assert new[sheet][0] == old[0], "header row must be unchanged"
     assert len(new[sheet]) == len(old), "row count must be unchanged for the mocked estate"
     layout = next(l for l in scanner.LAYOUTS.values() if l.sheet == sheet)
@@ -124,7 +129,9 @@ def test_other_services_sections(run_scan, data):
     new, _ = run_scan(data)
     old_sections = sections(BASELINE["Other Services"])
     new_sections = sections(new["Other Services"])
-    assert list(new_sections) == list(old_sections)               # same sections, same order
+    # same sections, same order; Phase 4 appends one section (the Cloud Asset Inventory sweep) at the end
+    assert list(new_sections)[:len(old_sections)] == list(old_sections)
+    assert list(new_sections)[len(old_sections):] == ["Public IAM Sweep (Cloud Asset Inventory)"]
     for title, (old_headers, old_rows) in old_sections.items():
         new_headers, new_rows = new_sections[title]
         if title in HEADER_FIXES:

@@ -216,7 +216,8 @@ def test_counts_reconcile_for_the_sanitized_estate(scanned):
 
 # ====================================================================== the fixtures themselves are sanitized
 
-FIXTURE_FILES = ["regression_estate.py", "sample_estate.py", "fixtures.py", "fixtures_iam.py", "fixtures_net.py"]
+FIXTURE_FILES = ["regression_estate.py", "sample_estate.py", "fixtures.py", "fixtures_iam.py", "fixtures_net.py",
+                 "fixtures_i1.py"]
 ALLOWED_PROJECTS = {"proj-a", "proj-b", "proj-gone", "other-proj", "shared-svc", "p"}
 ALLOWED_EMAIL_DOMAINS = ("example.com", "gmail.com", "iam.gserviceaccount.com", "developer.gserviceaccount.com",
                          "gcp-sa-pubsub.iam.gserviceaccount.com", "gcp-sa-x.iam.gserviceaccount.com",

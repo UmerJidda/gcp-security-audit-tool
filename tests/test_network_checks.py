@@ -100,7 +100,7 @@ def test_ssh_and_rdp_not_applicable(scanner, cid, port):
 def test_ssh_comment_says_what_the_rule_applies_to(scanner):
     out = status(scanner, "GCP-NET-002", rule(scanner, allow=[("tcp", "22")]))
     assert "the rule applies to all instances in the network" in out.comment and out.evidence
-    assert "Effective reachability is not verified" in out.comment
+    assert "Reachability is not verified" in out.comment and "effective verdict" in out.comment
     out = status(scanner, "GCP-NET-002", rule(scanner, allow=[("tcp", "22")], target_tags=("bastion",)))
     assert "the rule targets bastion" in out.comment
 

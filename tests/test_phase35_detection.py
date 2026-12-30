@@ -227,7 +227,7 @@ def test_matching_end_to_end_by_tag_and_by_service_account(run_scan):
     rows = {r[2]: r for r in sheets["Firewall Rules"][1:]}
     assert rows["by-tag"][12] == "1 VM(s), 1 running: tagged"
     assert rows["by-sa"][12] == "1 VM(s), 1 running: by-account"
-    assert rows["nobody"][12] == "No matching VM" and rows["nobody"][14:16] == ["LOW", "WARNING"]
+    assert rows["nobody"][12] == "No matching VM" and rows["nobody"][16:18] == ["LOW", "WARNING"]
     assert rows["broad"][12].startswith("3 VM(s), 3 running")
 
 
@@ -416,7 +416,8 @@ def test_finding_type_follows_status_unless_overridden(scanner):
 def test_every_check_has_a_documented_type_and_hardening_items_are_low_severity_findings(scanner):
     types = {c.warning_kind for c in scanner.CHECKS.values()}
     assert types <= set(scanner.FindingType.ALL) and "Hardening recommendation" in types
-    assert {cid for cid, c in scanner.CHECKS.items() if c.group_by} == {"GCP-NET-013", "GCP-NET-014"}
+    assert {cid for cid, c in scanner.CHECKS.items() if c.group_by} == {
+        "GCP-NET-013", "GCP-NET-014", "GCP-GKE-007", "GCP-GKE-008", "GCP-GKE-010", "GCP-GKE-011", "GCP-GKE-013"}
 
 
 def test_context_severity_overrides_the_check_severity_and_confidence_travels_to_the_finding(scanner):

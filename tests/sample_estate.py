@@ -7,6 +7,7 @@ several subnets without flow logs, public and non-public buckets).
 """
 from google.cloud import compute_v1 as gc
 
+import fixtures_i1 as f1
 import fixtures_iam as fi
 import fixtures_net as fn
 
@@ -134,4 +135,65 @@ def sample_estate():
         fn.bucket("scratch", props={"versioning": {"enabled": False}, "logging": None}),
         fn.bucket("unreadable-bucket", policy_error=fn.forbidden("no storage.buckets.getIamPolicy")),
     ]}
+    add_integration1(d)
     return d
+
+
+BASTION_SA = "bastion@proj-a.iam.gserviceaccount.com"
+
+
+def add_integration1(d):
+    """Phase 4 Integration 1 evidence: effective firewalls, organization policy, Cloud Asset Inventory, Cloud SQL, GKE."""
+    disc = d["discovery"]
+    # Effective firewalls: an organization (hierarchical) policy denies SSH from the internet to the bastion account,
+    # and a global network policy allows RDP and SSH from the internet to every VM in the default network.
+    hierarchy = f1.policy("org-baseline", "HIERARCHY",
+                          f1.prule(100, "deny", l4=(("tcp", ("22",)),), name="deny-ssh-bastion", target_sas=[BASTION_SA]),
+                          f1.prule(200, "goto_next", l4=(("all", ()),), name="delegate"))
+    network = f1.policy("net-policy", "NETWORK",
+                        f1.prule(1000, "allow", l4=(("tcp", ("22", "3389")),), name="allow-admin-anywhere"))
+    disc["compute.instances.getEffectiveFirewalls"] = f1.effective_table(d, policies=[hierarchy, network])
+
+    # Organization policy: key creation enforced, the rest as the project's effective policy shows them.
+    disc.update(f1.org_tables(effective={
+        "iam.disableServiceAccountKeyCreation": f1.enforced(),
+        "storage.publicAccessPrevention": f1.not_enforced(),
+        "compute.vmExternalIpAccess": {"spec": {"rules": [{"allowAll": True}]}},
+        "gcp.resourceLocations": f1.allowed_values("in:us-locations", "in:eu-locations"),
+        "compute.requireShieldedVm": f1.not_enforced(),
+    }, local=["storage.publicAccessPrevention"]))
+
+    # Cloud Asset Inventory: the bucket is assessed directly; the rest has no direct check.
+    disc["cloudasset.v1.searchAllIamPolicies"] = f1.cai_table([
+        f1.cai_result("//storage.googleapis.com/public-assets", "storage.googleapis.com/Bucket",
+                      "roles/storage.objectViewer", "allUsers"),
+        f1.cai_result("//bigquery.googleapis.com/projects/proj-a/datasets/open_stats", "bigquery.googleapis.com/Dataset",
+                      "roles/bigquery.dataViewer", "allUsers"),
+        f1.cai_result("//pubsub.googleapis.com/projects/proj-a/topics/status-feed", "pubsub.googleapis.com/Topic",
+                      "roles/pubsub.viewer", "allAuthenticatedUsers"),
+        f1.cai_result("//secretmanager.googleapis.com/projects/123456789012/secrets/demo-token",
+                      "secretmanager.googleapis.com/Secret", "roles/secretmanager.secretAccessor", "allUsers",
+                      condition={"title": "demo-window", "expression": "request.time < timestamp('2026-01-01T00:00:00Z')"}),
+    ], pages=2)
+
+    # Cloud SQL: one exposed MySQL instance, one private PostgreSQL instance, one stopped SQL Server instance.
+    disc.update(f1.sql_tables([
+        f1.sql_instance("orders-db", "MYSQL_8_0", networks=["0.0.0.0/0"], ssl_mode="ALLOW_UNENCRYPTED_AND_ENCRYPTED",
+                        binary_log=False, deletion_protection=False, flags={"local_infile": "on"}),
+        f1.sql_instance("analytics-pg", "POSTGRES_15", public=False, private_network="prod",
+                        flags={"log_connections": "on", "log_disconnections": "off", "cloudsql.iam_authentication": "on"},
+                        cmek="projects/proj-a/locations/us-central1/keyRings/sql/cryptoKeys/analytics"),
+        f1.sql_instance("legacy-mssql", "SQLSERVER_2019_STANDARD", networks=["203.0.113.0/24"], activation="NEVER",
+                        flags={"contained database authentication": "on"}),
+    ]))
+
+    # GKE: a standard cluster with weak node settings, and a private Autopilot cluster.
+    d["clusters"] = {P: [
+        f1.cluster("prod-gke", authorized=None, datapath="LEGACY_DATAPATH", network_policy=False, channel=None,
+                   binauthz="DISABLED", secrets="DECRYPTED", posture="DISABLED", version="1.27.3-gke.100",
+                   pools=[f1.node_pool("default-pool", sa=DEFAULT_SA, image="UBUNTU_CONTAINERD", metadata="GCE_METADATA",
+                                       auto_repair=False, version="1.27.3-gke.100"),
+                          f1.node_pool("batch-pool", sa="gke-nodes@proj-a.iam.gserviceaccount.com")]),
+        f1.cluster("edge-autopilot", autopilot=True, private_endpoint=True, pools=[f1.node_pool("pool-1")]),
+    ], "proj-b": []}
+    d["gke_server_config"] = {"us-central1": f1.server_config("1.29", "1.30", "1.31")}

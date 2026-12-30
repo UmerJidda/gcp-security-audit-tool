@@ -68,7 +68,7 @@ except ImportError as _import_error:  # pragma: no cover - environment problem
 
 log = logging.getLogger("gcp_audit")
 
-__version__ = "3.5.0"
+__version__ = "4.0.0"
 
 SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 PUBLIC_PRINCIPALS = ("allUsers", "allAuthenticatedUsers")
@@ -482,6 +482,11 @@ class Memo:
             raise entry["error"]
         return entry["value"]
 
+    def has(self, key):
+        """True once `key` has been requested (computed or failed)."""
+        with self._lock:
+            return key in self._entries
+
     def clear(self):
         with self._lock:
             self._entries.clear()
@@ -528,6 +533,9 @@ class CheckResult:
     severity: Optional[str] = None      # context-adjusted severity; the check's own severity when unset
     kind: Optional[str] = None          # FindingType override; derived from the status when unset
     context: str = ""                   # why this matters for this particular resource or principal
+    verdict: str = ""                   # effective firewall verdict (ALLOWED, BLOCKED, ...), kept apart from status
+    note: str = ""                      # supporting context for the Findings sheet (organization policy, effective
+                                        # firewall verdict); never part of the technical sheet comment
 
 
 @dataclass
@@ -580,6 +588,7 @@ class Finding:
     group_key: str = ""
     context: str = ""
     group_detail: str = ""
+    verdict: str = ""
 
     def to_dict(self):
         return asdict(self)
@@ -609,6 +618,7 @@ class CheckDef:
     warning_kind: str = "Potential risk"     # FindingType of this check's WARNING results
     docs: str = ""                           # Google Cloud documentation for the control
     group_by: Optional[str] = None           # resource property under which findings are grouped in the report
+    applies: Optional[Callable] = None       # fn(resource) -> bool; when it is False the check is not run at all
 
 
 CHECKS: Dict[str, CheckDef] = {}
@@ -616,7 +626,7 @@ CHECKS: Dict[str, CheckDef] = {}
 
 def register_check(*, id, name, category, subcategory, description, resource_types, severity,
                    evidence_requirements, remediation, why_it_matters="", confidence="HIGH",
-                   compliance=None, mitre=(), advisory=False):
+                   compliance=None, mitre=(), advisory=False, applies=None):
     """Decorator that registers fn(resource) -> CheckResult as a security check."""
     def decorator(fn):
         if id in CHECKS:
@@ -626,7 +636,7 @@ def register_check(*, id, name, category, subcategory, description, resource_typ
             description=description, resource_types=tuple(resource_types), severity=severity,
             evaluate=fn, evidence_requirements=evidence_requirements, remediation=remediation,
             why_it_matters=why_it_matters, confidence=confidence,
-            compliance=compliance or {}, mitre=tuple(mitre), advisory=advisory,
+            compliance=compliance or {}, mitre=tuple(mitre), advisory=advisory, applies=applies,
         )
         return fn
     return decorator
@@ -717,7 +727,7 @@ def evaluate_resource(check_ids, res):
     out = []
     for cid in check_ids:
         check = CHECKS[cid]
-        if res.type in check.resource_types:
+        if res.type in check.resource_types and (check.applies is None or check.applies(res)):
             out.append((check, run_check(check, res)))
     return out
 
@@ -772,7 +782,7 @@ def build_finding(check, result, res):
         id=check.id, title=check.name, category=check.category, subcategory=check.subcategory,
         severity=effective_severity(check, result) if reportable else Severity.INFORMATIONAL,
         status=result.status, description=check.description,
-        why_it_matters=" ".join(x for x in (check.why_it_matters, result.context) if x),
+        why_it_matters=" ".join(x for x in (check.why_it_matters, result.context, result.note) if x),
         affected_resources=[res.id], evidence=[asdict(e) for e in result.evidence],
         recommendation=check.remediation, mitre_attack=list(check.mitre),
         confidence=result.confidence or check.confidence, project=res.project,
@@ -781,6 +791,7 @@ def build_finding(check, result, res):
         group_key=str(res.properties.get(check.group_by, "")) if check.group_by else "",
         context=result.context,
         group_detail=str(res.properties.get("vpc_type", "")) if check.group_by else "",
+        verdict=result.verdict,
     )
 
 
@@ -798,10 +809,11 @@ class SheetLayout:
     sheet: Optional[str] = None     # worksheet name; None -> section of "Other Services"
     title: str = ""        # section title inside "Other Services"
     extra: bool = False    # sheet added after the original ones (written after "Other Services")
+    legacy_width: int = 0  # >0: columns after this many were appended later; audit_<key>() still returns this many
 
 
-def _L(key, headers, sev, status, comment, sheet=None, title="", extra=False):
-    return SheetLayout(key, tuple(headers), sev, status, comment, sheet, title, extra)
+def _L(key, headers, sev, status, comment, sheet=None, title="", extra=False, legacy_width=0):
+    return SheetLayout(key, tuple(headers), sev, status, comment, sheet, title, extra, legacy_width)
 
 
 LAYOUTS: Dict[str, SheetLayout] = {l.key: l for l in [
@@ -820,8 +832,12 @@ LAYOUTS: Dict[str, SheetLayout] = {l.key: l for l in [
        15, 16, 17, sheet="Cloud Storage"),
     _L("gke", ["S.No", "Project", "Cluster Name", "Location", "Status", "Fleet", "Nodes", "vCPU", "Memory",
                "Version", "Private", "Network Policy", "Workload Identity", "Node Count", "Cluster Status",
-               "Severity", "Status", "Comment", "Customer Comment"],
-       15, 16, 17, sheet="GKE"),
+               "Severity", "Status", "Comment", "Customer Comment",
+               # Phase 4 columns, appended after Customer Comment so the first 19 keep their positions
+               "Autopilot", "Private Endpoint", "Authorized Networks", "Datapath", "Release Channel", "Legacy ABAC",
+               "Client Certificate", "Binary Authorization", "Secrets Encryption", "Shielded Nodes",
+               "Logging / Monitoring", "Security Posture", "Kubernetes-Level Controls"],
+       15, 16, 17, sheet="GKE", legacy_width=19),
     _L("load_balancers", ["S.No", "Project", "Name", "Type", "IP", "Protocol", "Backend", "Region",
                           "Severity", "Status", "Comment", "Customer Comment"],
        8, 9, 10, sheet="Load Balancers"),
@@ -830,6 +846,19 @@ LAYOUTS: Dict[str, SheetLayout] = {l.key: l for l in [
     # Sections of the "Other Services" sheet
     _L("cloud_functions", ["S.No", "Project", "Name", "Region", "Severity", "Status", "Comment"],
        4, 5, 6, title="Cloud Functions"),
+    _L("firewall_policies", ["S.No", "Project", "Policy", "Policy Type", "Rule", "Priority", "Action", "Sources",
+                             "Protocols / Ports", "Applies To", "Effective Verdict", "Effective Detail", "Severity",
+                             "Status", "Comment", "Customer Comment"], 12, 13, 14, sheet="Firewall Policies", extra=True),
+    _L("cloud_sql", ["S.No", "Project", "Instance", "Region", "Database Version", "State", "Tier", "Public IP",
+                     "Private IP", "SSL Mode", "Authorized Networks", "Backups", "Point-in-Time Recovery",
+                     "Deletion Protection", "Encryption", "IAM Database Auth", "Severity", "Status", "Comment",
+                     "Customer Comment"], 16, 17, 18, sheet="Cloud SQL", extra=True),
+    _L("gke_node_pools", ["S.No", "Project", "Cluster", "Node Pool", "Location", "Version", "Image", "Service Account",
+                          "OAuth Scopes", "Secure Boot", "Metadata Mode", "Auto-Upgrade", "Auto-Repair", "Severity",
+                          "Status", "Comment", "Customer Comment"], 13, 14, 15, sheet="GKE Node Pools", extra=True),
+    _L("org_policies", ["S.No", "Project", "Constraint", "Type", "Effective State", "Source", "Values",
+                        "Constraint Default", "Severity", "Status", "Comment", "Customer Comment"],
+       8, 9, 10, sheet="Org Policies", extra=True),
     _L("cloud_run", ["S.No", "Project", "Service", "URL", "Severity", "Status", "Comment"],
        4, 5, 6, title="Cloud Run"),
     _L("bigquery", ["S.No", "Project", "Dataset", "Region", "Severity", "Status", "Comment"],
@@ -862,8 +891,9 @@ LAYOUTS: Dict[str, SheetLayout] = {l.key: l for l in [
     # Phase 3 sheets (network, compute, storage detail). Appended after the identity sheets.
     _L("firewall_rules", ["S.No", "Project", "Rule", "Network", "Direction", "Action", "Priority",
                           "Sources / Destinations", "Targets", "Protocols / Ports", "Logging", "Disabled",
-                          "Applies To", "Exposure", "Severity", "Status", "Comment", "Customer Comment"],
-       14, 15, 16, sheet="Firewall Rules", extra=True),
+                          "Applies To", "Exposure", "Effective Verdict", "Effective Detail", "Severity", "Status",
+                          "Comment", "Customer Comment"],
+       16, 17, 18, sheet="Firewall Rules", extra=True),
     _L("subnets", ["S.No", "Project", "Network", "VPC Type", "Subnet", "Region", "CIDR", "Purpose",
                    "Private Google Access", "Flow Logs", "Severity", "Status", "Comment", "Customer Comment"],
        10, 11, 12, sheet="Subnets", extra=True),
@@ -871,6 +901,10 @@ LAYOUTS: Dict[str, SheetLayout] = {l.key: l for l in [
                  "Severity", "Status", "Comment", "Customer Comment"], 9, 10, 11, sheet="Disks", extra=True),
     _L("snapshots_images", ["S.No", "Project", "Name", "Kind", "Created", "Encryption", "Public", "Severity",
                             "Status", "Comment", "Customer Comment"], 7, 8, 9, sheet="Snapshots & Images", extra=True),
+    # Phase 4: appended last so the existing Other Services sections keep their order
+    _L("public_iam_sweep", ["S.No", "Project", "Resource", "Asset Type", "Role", "Principal", "Condition", "Notes",
+                            "Severity", "Status", "Comment"], 8, 9, 10, title="Public IAM Sweep (Cloud Asset Inventory)",
+       extra=True),
 ]}
 
 
@@ -1317,13 +1351,16 @@ def _net_inventory(project, credentials):
                 inv[name], inv["exceptions"][name] = None, exc
                 inv["errors"][name] = issue_from_exception(exc, name)
 
-        part("networks", lambda: list(compute_v1.NetworksClient(credentials=credentials).list(project=project)))
-        part("subnets", lambda: [
+        part("networks", lambda: api_call(
+            lambda: list(compute_v1.NetworksClient(credentials=credentials).list(project=project))))
+        part("subnets", lambda: api_call(lambda: [
             (region.split("/")[-1], s)
             for region, resp in compute_v1.SubnetworksClient(credentials=credentials).aggregated_list(project=project)
-            for s in resp.subnetworks])
-        part("firewalls", lambda: list(compute_v1.FirewallsClient(credentials=credentials).list(project=project)))
-        part("routes", lambda: list(compute_v1.RoutesClient(credentials=credentials).list(project=project)))
+            for s in resp.subnetworks]))
+        part("firewalls", lambda: api_call(
+            lambda: list(compute_v1.FirewallsClient(credentials=credentials).list(project=project))))
+        part("routes", lambda: api_call(
+            lambda: list(compute_v1.RoutesClient(credentials=credentials).list(project=project))))
         return inv
     return _MEMO.get(("net", id(credentials), project), load)
 
@@ -1399,8 +1436,8 @@ def _instances(project, credentials):
     """[(zone, [instances])] read once per project; shared by the compute and firewall services."""
     def load():
         client = compute_v1.InstancesClient(credentials=credentials)
-        return [(zone, list(resp.instances)) for zone, resp in client.aggregated_list(project=project)
-                if resp.instances]
+        return api_call(lambda: [(zone, list(resp.instances)) for zone, resp in client.aggregated_list(project=project)
+                                 if resp.instances])
     return _MEMO.get(("instances", id(credentials), project), load)
 
 
@@ -1409,6 +1446,9 @@ def _vm_summary(zone, inst):
     return {"name": inst.name, "zone": zone.split("/")[-1], "status": inst.status,
             "state": vm_state_class(inst.status),
             "network_refs": {_net_ref(nic.network) for nic in inst.network_interfaces},
+            "nics": [{"name": nic.name or f"nic{n}", "network_ref": _net_ref(nic.network),
+                      "external": any(ac.nat_i_p for ac in nic.access_configs)}
+                     for n, nic in enumerate(inst.network_interfaces)],
             "tags": list(inst.tags.items), "sa_emails": [sa.email for sa in inst.service_accounts],
             "external": any(ac.nat_i_p for nic in inst.network_interfaces for ac in nic.access_configs)}
 
@@ -1477,6 +1517,8 @@ def exposure_class(entries):
 def collect_firewall_rules(project, credentials):
     rules = [_firewall_props(fw) for fw in _require(_net_inventory(project, credentials), "firewalls")]
     vms, vm_issue = _vm_summaries(project, credentials)
+    eff = _effective_firewalls(project, credentials) if vms is not None and any(
+        is_internet_ingress_allow(r) for r in rules) else None
     out = Collection()
     for rule in rules:
         props = {k: v for k, v in rule.items() if k != "name"}
@@ -1488,6 +1530,8 @@ def collect_firewall_rules(project, credentials):
             res.properties["matching_vms"] = [
                 {"name": v["name"], "zone": v["zone"], "status": v["status"], "state": v["state"],
                  "external": v["external"]} for v in vms if rule_applies_to_vm(rule, v)]
+            if eff is not None and is_internet_ingress_allow(rule):
+                attach_rule_verdict(res, eff, rule, vms)
         out.resources.append(res)
     return out
 
@@ -1590,6 +1634,9 @@ def collect_compute(project, credentials):
                 res.properties["internet_rules"] = [
                     {"name": r["name"], "allowed": r["allowed"], "source_ranges": r["source_ranges"]}
                     for r in all_rules if is_internet_ingress_allow(r) and rule_applies_to_vm(r, vm)]
+                if public_ips and vm["state"] == "running" and res.properties["internet_rules"]:
+                    attach_vm_verdict(res, _effective_firewalls(project, credentials), vm,
+                                      res.properties["internet_rules"])
             out.resources.append(res)
     return out
 
@@ -1675,9 +1722,8 @@ def _acl_state(acl, applicable):
 
 
 def collect_storage(project, credentials):
-    client = storage.Client(project=project, credentials=credentials)
     out = Collection()
-    for b in client.list_buckets():
+    for b in _buckets(project, credentials):
         iam_cfg = b.iam_configuration
         uniform = iam_cfg.uniform_bucket_level_access_enabled
         res = _resource(
@@ -1710,20 +1756,6 @@ def collect_storage(project, credentials):
         if issue:
             res.errors["default_acl_entries"] = issue
         out.resources.append(res)
-    return out
-
-
-def collect_gke(project, credentials):
-    client = container_v1.ClusterManagerClient(credentials=credentials)
-    clusters = client.list_clusters(parent=f"projects/{project}/locations/-")
-    out = Collection()
-    for c in clusters.clusters:
-        out.resources.append(_resource(
-            project, "gke_cluster", c.name, "container.clusters.list", location=c.location,
-            status=c.status, nodes=c.current_node_count, version=c.current_master_version,
-            private_nodes=get_path(c, "private_cluster_config.enable_private_nodes"),
-            network_policy=get_path(c, "network_policy.enabled"),
-            workload_pool=get_path(c, "workload_identity_config.workload_pool")))
     return out
 
 
@@ -1994,7 +2026,8 @@ def check_compute_public_ip(res):
             evidence, confidence="LOW", severity=Severity.MEDIUM)
     classes = {exposure_class(r["allowed"]) for r in rules}
     names = ", ".join(sorted({r["name"] for r in rules})[:4])
-    tail = " Effective reachability is not verified (rule priority, deny rules and firewall policies are not evaluated)."
+    tail = (" This describes rule configuration; the effective firewall verdict (priority, deny rules and firewall "
+            "policies) is reported separately. Reachability is not verified.")
     if classes & {"all", "admin"}:
         what = "all ports" if "all" in classes else "administrative or database ports"
         # Confirmed only while the VM is running: a stopped VM exposes nothing until it is started.
@@ -2761,8 +2794,10 @@ def _scope(p):
     return "all instances in the network" if not targets else "instances with " + ", ".join(targets)
 
 
-_FIREWALL_NOTE = ("Rule configuration only: higher-priority deny rules, hierarchical and network firewall "
-                  "policies, and whether any instance has an external IP are not evaluated.")
+_FIREWALL_NOTE = ("The result describes rule configuration and VM applicability. For running VMs with an external "
+                  "IP, an effective verdict (rule priority, deny rules and hierarchical, system and network firewall "
+                  "policies, as returned by instances.getEffectiveFirewalls) is reported next to it without changing "
+                  "this result. Reachability is not verified.")
 
 
 def exposure_context(res):
@@ -2789,8 +2824,8 @@ def exposure_context(res):
             "text": f"{len(vms)} VM(s) match ({scope}) but none is both running and has an external IP ({names})"}
 
 
-_REACHABILITY_NOTE = ("Effective reachability is not verified: rule priority, deny rules and hierarchical or network "
-                      "firewall policies are not evaluated.")
+_REACHABILITY_NOTE = ("This describes rule configuration; the effective verdict, which takes rule priority, deny rules "
+                      "and firewall policies into account, is reported separately. Reachability is not verified.")
 
 
 def _exposure_result(res, base, headline):
@@ -3463,6 +3498,1959 @@ def check_storage_external(res):
 
 
 # ======================================================================
+# 8b. PHASE 4, INTEGRATION 1: Organization Policy, Cloud Asset Inventory, effective firewalls, Cloud SQL, GKE
+# ======================================================================
+
+def _buckets(project, credentials):
+    """Buckets of the project, read once per scan (shared by the storage service and the Organization Policy triggers)."""
+    def load():
+        client = storage.Client(project=project, credentials=credentials)
+        return api_call(lambda: list(client.list_buckets()))
+    return _MEMO.get(("buckets", id(credentials), project), load)
+
+
+# ---------------------------------------------------------------------------
+# Effective Organization Policy
+# ---------------------------------------------------------------------------
+# projects/{project}/policies/{constraint}:getEffectivePolicy returns the policy after merging the hierarchy and
+# evaluating conditions, so it carries no etag and no condition. It does not say which ancestor set a rule. The scanner
+# may only see the project's effective result: it never names the originating policy, only whether the project itself
+# carries a policy for the constraint (projects.policies.list).
+
+ORG_CONSTRAINTS = (
+    ("iam.disableServiceAccountKeyCreation", "boolean", "Disable service account key creation"),
+    ("iam.allowedPolicyMemberDomains", "list", "Domain restricted sharing"),
+    ("compute.requireOsLogin", "boolean", "Require OS Login"),
+    ("compute.vmExternalIpAccess", "list", "Define allowed external IPs for VM instances"),
+    ("storage.publicAccessPrevention", "boolean", "Enforce public access prevention"),
+    ("compute.skipDefaultNetworkCreation", "boolean", "Skip default network creation"),
+    ("iam.automaticIamGrantsForDefaultServiceAccounts", "boolean", "Disable automatic IAM grants for default service accounts"),
+    ("sql.restrictPublicIp", "boolean", "Restrict public IP access on Cloud SQL instances"),
+    ("compute.requireShieldedVm", "boolean", "Shielded VM"),
+    ("compute.disableSerialPortAccess", "boolean", "Disable VM serial port access"),
+    ("gcp.resourceLocations", "list", "Google Cloud Platform - Resource Location Restriction"),
+)
+
+# Which finding gets an explanatory note from which constraint (context only: nothing is suppressed).
+ORG_CONTEXT = {
+    "GCP-IAM-011": "iam.disableServiceAccountKeyCreation", "GCP-IAM-012": "iam.disableServiceAccountKeyCreation",
+    "GCP-IAM-008": "iam.allowedPolicyMemberDomains", "GCP-STORAGE-008": "iam.allowedPolicyMemberDomains",
+    "GCP-IAM-010": "iam.automaticIamGrantsForDefaultServiceAccounts",
+    "GCP-COMPUTE-001": "compute.vmExternalIpAccess", "GCP-COMPUTE-004": "compute.requireShieldedVm",
+    "GCP-COMPUTE-005": "compute.requireOsLogin", "GCP-COMPUTE-007": "compute.disableSerialPortAccess",
+    "GCP-STORAGE-001": "storage.publicAccessPrevention", "GCP-STORAGE-002": "storage.publicAccessPrevention",
+    "GCP-STORAGE-003": "storage.publicAccessPrevention", "GCP-NET-008": "compute.skipDefaultNetworkCreation",
+    "GCP-SQL-001": "sql.restrictPublicIp", "GCP-SQL-002": "sql.restrictPublicIp",
+}
+
+
+class OrgState:
+    ENFORCED = "ENFORCED"
+    NOT_ENFORCED = "NOT_ENFORCED"
+    ALLOW_ALL = "ALLOW_ALL"
+    DENY_ALL = "DENY_ALL"
+    RESTRICTED = "RESTRICTED"            # a list constraint with allowed or denied values
+    UNSET = "UNSET"                      # no policy anywhere: the constraint default applies
+    CONDITIONAL = "CONDITIONAL"          # rules still carry conditions, so no single answer is claimed
+    RESET = "RESET"
+    DENIED = "DENIED"                    # permission denied
+    API_DISABLED = "API_DISABLED"
+    UNSUPPORTED = "UNSUPPORTED"          # the constraint is not in the project's constraint list
+    UNKNOWN = "UNKNOWN"                  # could not tell unset from unsupported, or another failure
+    ASSESSED = (ENFORCED, NOT_ENFORCED, ALLOW_ALL, DENY_ALL, RESTRICTED, UNSET, CONDITIONAL, RESET)
+
+
+def parse_effective_policy(kind, policy):
+    """(state, values) from a GoogleCloudOrgpolicyV2Policy dict. Enforcement is claimed only for an enforcing rule.
+
+    Proto3 JSON omits false booleans, so a boolean rule without `enforce` means not enforced. A dry-run spec is audit
+    only and is ignored."""
+    spec = (policy or {}).get("spec") or {}
+    rules = spec.get("rules") or []
+    if spec.get("reset"):
+        return OrgState.RESET, []
+    if not rules:
+        return OrgState.UNSET, []
+    if any(r.get("condition") for r in rules):
+        return OrgState.CONDITIONAL, []
+    if kind == "boolean":
+        return (OrgState.ENFORCED if any(r.get("enforce") is True for r in rules) else OrgState.NOT_ENFORCED), []
+    if any(r.get("denyAll") for r in rules):
+        return OrgState.DENY_ALL, []
+    if any(r.get("allowAll") for r in rules):
+        return OrgState.ALLOW_ALL, []
+    values = []
+    for r in rules:
+        v = r.get("values") or {}
+        values += [f"allow:{x}" for x in v.get("allowedValues") or []] + \
+                  [f"deny:{x}" for x in v.get("deniedValues") or []]
+    return (OrgState.RESTRICTED, values) if values else (OrgState.UNSET, [])
+
+
+def _org_states(project, credentials):
+    """{"constraints": {name: info}, "api_disabled": exception or None}, read once per project. Never raises."""
+    def load():
+        org = build("orgpolicy", "v2", credentials=credentials)
+        policies = org.projects().policies()
+        known, constraints_issue = {}, None
+        try:
+            listing = org.projects().constraints()
+            for c in paged_execute(listing, listing.list(parent=f"projects/{project}"), "constraints"):
+                known[c.get("name", "").split("/")[-1]] = {"default": c.get("constraintDefault"),
+                                                           "boolean": "booleanConstraint" in c}
+        except Exception as exc:
+            constraints_issue = issue_from_exception(exc, "constraints")
+        local = None
+        try:
+            local = {p.get("name", "").split("/")[-1]
+                     for p in paged_execute(policies, policies.list(parent=f"projects/{project}"), "policies")}
+        except Exception as exc:
+            log.debug("organization policy list unavailable for %s: %s", project, describe_error(exc))
+        out, disabled = {}, None
+        for constraint, kind, _label in ORG_CONSTRAINTS:
+            default = (known.get(constraint) or {}).get("default")
+            info = {"kind": kind, "state": OrgState.UNKNOWN, "values": [], "source": "Not determined", "issue": None,
+                    "default": default or "", "default_enforced": kind == "boolean" and default == "DENY"}
+            if disabled is not None:
+                info.update(state=OrgState.API_DISABLED, issue=issue_from_exception(disabled, constraint))
+                out[constraint] = info
+                continue
+            try:
+                policy = api_call(policies.getEffectivePolicy(name=f"projects/{project}/policies/{constraint}").execute)
+                info["state"], info["values"] = parse_effective_policy(kind, policy)
+            except Exception as exc:
+                issue = issue_from_exception(exc, constraint)
+                info["issue"] = issue
+                if issue.kind == ErrorKind.API_DISABLED:
+                    disabled = exc
+                    info["state"] = OrgState.API_DISABLED
+                elif issue.kind in (ErrorKind.PERMISSION_DENIED, ErrorKind.AUTH):
+                    info["state"] = OrgState.DENIED
+                elif constraints_issue is None and constraint not in known:
+                    info["state"], info["issue"] = OrgState.UNSUPPORTED, None
+                elif issue.kind == ErrorKind.NOT_FOUND and constraints_issue is None:
+                    info["state"], info["issue"] = OrgState.UNSET, None
+                else:
+                    info["state"] = OrgState.UNKNOWN
+            if info["state"] in OrgState.ASSESSED:
+                if local is None:
+                    info["source"] = "Not determined"
+                elif constraint in local:
+                    info["source"] = "Set on this project"
+                elif info["state"] == OrgState.UNSET:
+                    info["source"] = "Not set (constraint default)"
+                else:
+                    info["source"] = "Inherited (the originating policy is not identified)"
+            out[constraint] = info
+        return {"constraints": out, "api_disabled": disabled}
+    return _MEMO.get(("org", id(credentials), project), load)
+
+
+def org_note(constraint, info):
+    """One sentence about a constraint for a related finding, or '' when the state could not be established."""
+    state, base = info["state"], f"Organization policy {constraint}"
+    if state == OrgState.ENFORCED:
+        return (f"{base} is enforced in the effective policy of this project. It governs new or changed resources "
+                f"and does not show that this resource complies.")
+    if state in (OrgState.NOT_ENFORCED, OrgState.UNSET):
+        return f"{base} is not enforced in the effective policy of this project."
+    if state == OrgState.ALLOW_ALL:
+        return f"{base} allows all values in the effective policy of this project."
+    if state == OrgState.DENY_ALL:
+        return f"{base} denies all values in the effective policy of this project."
+    if state == OrgState.RESTRICTED:
+        return f"{base} restricts values in the effective policy of this project ({len(info['values'])} listed)."
+    return ""
+
+
+def _apply_org_context(results, project, credentials):
+    """Attach organization policy notes to findings, only when the Organization Policies service is part of the scan.
+    A note never changes a status, severity or technical comment."""
+    if not _MEMO.has(("org_enabled", id(credentials), project)):
+        return
+    try:
+        states = _org_states(project, credentials)["constraints"]
+    except Exception:
+        return
+    for check, result in results:
+        constraint = ORG_CONTEXT.get(check.id)
+        if constraint and result.status in (Status.FAIL, Status.WARNING):
+            note = org_note(constraint, states[constraint])
+            if note:
+                result.note = (result.note + " " if result.note else "") + note
+
+
+def _org_triggers(project, credentials):
+    """{constraint: (relevant exposure observed?, what was seen)}. None means the evidence could not be read."""
+    out = {}
+
+    def guard(constraint, fn):
+        try:
+            out[constraint] = fn()
+        except Exception:
+            out[constraint] = (None, "the related evidence could not be read")
+
+    def keys():
+        inv = _sa_inventory(project, credentials)
+        if any(e["keys"] is None for e in inv):
+            return None, "service account keys could not be read"
+        n = sum(1 for e in inv for k in e["keys"] if k.get("keyType") == "USER_MANAGED")
+        return n > 0, f"{n} user-managed service account key(s)"
+
+    def external_ip():
+        vms, _issue = _vm_summaries(project, credentials)
+        if vms is None:
+            return None, "the VM inventory could not be read"
+        n = sum(1 for v in vms if v["external"])
+        return n > 0, f"{n} VM(s) with an external IP"
+
+    def buckets():
+        n = sum(1 for b in _buckets(project, credentials) if b.iam_configuration.public_access_prevention != "enforced")
+        return n > 0, f"{n} bucket(s) without bucket-level public access prevention"
+
+    def domains():
+        policy, _roles = _iam_analysis(project, credentials)
+        members = {m for b in policy.get("bindings", []) for m in b.get("members", [])}
+        n = sum(1 for m in members if classify_principal(m, project).code in ("public", "external"))
+        return n > 0, f"{n} public or external principal(s) in the project IAM policy"
+
+    def os_login():
+        project_md, _issue = _project_flags(project, credentials)
+        total = off = 0
+        for _zone, group in _instances(project, credentials):
+            for inst in group:
+                probe = CloudResource(id="", type="compute_instance", name=inst.name, project=project,
+                                      properties={"md": metadata_flags(inst.metadata), "project_md": project_md})
+                flag = effective_flag(probe, "enable-oslogin")
+                if flag is None:
+                    return None, "the OS Login state of some VMs could not be established"
+                total += 1
+                off += 0 if flag else 1
+        return off > 0, f"{off} of {total} VM(s) without OS Login"
+
+    def sql_public():
+        instances, _issue = _sql_instances(project, credentials)
+        if instances is None:
+            return None, "Cloud SQL instances could not be read"
+        n = sum(1 for i in instances if i["public_ip"])
+        return n > 0, f"{n} Cloud SQL instance(s) with a public IPv4 address"
+
+    guard("iam.disableServiceAccountKeyCreation", keys)
+    guard("compute.vmExternalIpAccess", external_ip)
+    guard("storage.publicAccessPrevention", buckets)
+    guard("iam.allowedPolicyMemberDomains", domains)
+    guard("compute.requireOsLogin", os_login)
+    guard("sql.restrictPublicIp", sql_public)
+    return out
+
+
+def collect_org_policies(project, credentials):
+    """One row per constraint: the effective state, whether the project carries its own policy, and the values."""
+    states = _org_states(project, credentials)
+    if states["api_disabled"] is not None:
+        raise states["api_disabled"]
+    triggers = _org_triggers(project, credentials)
+    out = Collection()
+    for constraint, kind, label in ORG_CONSTRAINTS:
+        info = states["constraints"][constraint]
+        seen, text = triggers.get(constraint, (None, ""))
+        res = _resource(project, "org_policy", constraint, "orgpolicy.projects.policies.getEffectivePolicy",
+                        label=label, kind=kind, state=info["state"], origin=info["source"], values=info["values"],
+                        default=info["default"], default_enforced=info["default_enforced"], trigger=seen,
+                        trigger_text=text)
+        if info["state"] in (OrgState.DENIED, OrgState.UNKNOWN) and info["issue"]:
+            res.errors["state"] = info["issue"]
+        out.resources.append(res)
+    return out
+
+
+def _org_hardening(res, why):
+    p = res.properties
+    issue = res.errors.get("state")
+    if issue:
+        return CheckResult(issue.status, issue.comment)
+    state = p["state"]
+    if state in (OrgState.UNSUPPORTED, OrgState.UNKNOWN):
+        return CheckResult(Status.UNKNOWN, f"The effective policy of this constraint could not be established ({state})")
+    if state == OrgState.ENFORCED or (state == OrgState.UNSET and p.get("default_enforced")):
+        return CheckResult(Status.PASS)
+    if p["kind"] == "list" and state in (OrgState.RESTRICTED, OrgState.DENY_ALL):
+        return CheckResult(Status.PASS)          # the list constraint limits values (which values is not judged)
+    if state in (OrgState.CONDITIONAL, OrgState.RESET):
+        return CheckResult(Status.UNKNOWN, f"The effective state is {state}; enforcement cannot be stated")
+    if p["trigger"] is None:
+        return CheckResult(Status.UNKNOWN, f"Not enforced, but whether it is relevant could not be established "
+                                           f"({p['trigger_text']})")
+    if not p["trigger"]:
+        return CheckResult(Status.NOT_APPLICABLE, f"Not enforced, but no related exposure was observed "
+                                                  f"({p['trigger_text']})")
+    return CheckResult(Status.WARNING, f"{why} The constraint is {state.lower().replace('_', ' ')} in the effective "
+                                       f"policy of this project; observed: {p['trigger_text']}.",
+                       evidence_for(res, "state", "origin", "values", "trigger_text"), severity=Severity.LOW,
+                       confidence="HIGH", kind=FindingType.HARDENING)
+
+
+def _org_check(cid, constraint, name, why_it_matters, remediation, why, subcategory):
+    @register_check(
+        id=cid, name=name, category="Organization Policy", subcategory=subcategory, resource_types=("org_policy",),
+        severity=Severity.LOW, applies=lambda res, c=constraint: res.name == c,
+        description=f"The effective organization policy {constraint} is not enforced while the project shows the "
+                    "exposure this control is meant to prevent. Only the project's effective policy is read: folder and "
+                    "organization policies are not, and an enforced policy governs new or changed resources, so it does "
+                    "not prove that existing resources comply. This is a hardening recommendation, never a failure.",
+        why_it_matters=why_it_matters,
+        evidence_requirements="Effective policy from orgpolicy projects.policies.getEffectivePolicy, plus the related "
+                              "resource inventory.",
+        remediation=remediation)
+    def check(res):
+        return _org_hardening(res, why)
+    return check
+
+
+check_org_sa_keys = _org_check(
+    "GCP-ORG-001", "iam.disableServiceAccountKeyCreation", "Service account key creation is not restricted by organization policy",
+    "User-managed keys are long-lived credentials; the policy prevents new ones from being created.",
+    "Enforce iam.disableServiceAccountKeyCreation where keyless authentication is possible, with exceptions where required.",
+    "The project has user-managed service account keys and nothing prevents creating more.", "Credentials")
+check_org_external_ip = _org_check(
+    "GCP-ORG-002", "compute.vmExternalIpAccess", "VM external IP access is not restricted by organization policy",
+    "Without the policy any VM in the project can be given an external IP address.",
+    "Use compute.vmExternalIpAccess to allow external IPs only for named VMs.",
+    "VMs with external IPs exist and any VM may be given one.", "Network Exposure")
+check_org_pap = _org_check(
+    "GCP-ORG-003", "storage.publicAccessPrevention", "Public access prevention is not enforced by organization policy",
+    "Buckets without prevention can be made public by anyone who can edit their IAM policy.",
+    "Enforce storage.publicAccessPrevention, or enforce public access prevention on each bucket.",
+    "Buckets exist without bucket-level public access prevention.", "Public Access")
+check_org_domains = _org_check(
+    "GCP-ORG-004", "iam.allowedPolicyMemberDomains", "Domain restricted sharing is not set by organization policy",
+    "Without domain restricted sharing, IAM policies can name identities from any domain, or the public.",
+    "Set iam.allowedPolicyMemberDomains to your Cloud Identity or Workspace customer IDs.",
+    "Public or external principals appear in the project IAM policy.", "Identity")
+check_org_os_login = _org_check(
+    "GCP-ORG-005", "compute.requireOsLogin", "OS Login is not required by organization policy",
+    "The policy makes OS Login the default for new VMs and projects, keeping SSH access under IAM.",
+    "Enforce compute.requireOsLogin and enable OS Login on existing VMs.",
+    "VMs exist without OS Login.", "SSH Access")
+check_org_sql_public = _org_check(
+    "GCP-ORG-006", "sql.restrictPublicIp", "Public IP on Cloud SQL is not restricted by organization policy",
+    "Without the policy any Cloud SQL instance in the project can be given a public IPv4 address.",
+    "Enforce sql.restrictPublicIp and use private IP with the Cloud SQL Auth Proxy.",
+    "Cloud SQL instances with a public IPv4 address exist.", "Network Exposure")
+
+
+ORG_CONTEXT_ONLY = "Reported for context only: no finding is generated for this constraint"
+
+
+def render_org_policy(i, r, sev, st, cm):
+    p = r.properties
+    if cm == INVENTORY_COMMENT:
+        sev, st, cm = Severity.INFORMATIONAL, Status.NOT_APPLICABLE, ORG_CONTEXT_ONLY
+    return [i, r.project, r.name, p["kind"], p["state"], p["origin"], ", ".join(p["values"]) or "-",
+            p["default"] or "-", sev, st, cm, ""]
+
+
+# ---------------------------------------------------------------------------
+# Effective firewall evaluation
+# ---------------------------------------------------------------------------
+# instances.getEffectiveFirewalls (one call per network interface; networkInterface is required) returns the VPC firewall
+# rules in `firewalls` and the firewall policies in `firewallPolicys`, each with a `type`. Google's current reference
+# lists HIERARCHY, NETWORK, NETWORK_REGIONAL, SYSTEM_GLOBAL and SYSTEM_REGIONAL; it is the only read-only method that
+# returns system policies, so the evaluation is only as complete as that response and every verdict says "per the
+# policies the API returned". A policy type with no documented place in the evaluation order makes affected traffic
+# UNCERTAIN, never ALLOWED or BLOCKED.
+#
+# Documented order (Google, "Evaluation order for firewall policies and rules"):
+#   AFTER_CLASSIC_FIREWALL (default): hierarchical, regional system, VPC rules, global network, regional network
+#   BEFORE_CLASSIC_FIREWALL:          hierarchical, regional system, global network, regional network, VPC rules
+# then the implied ingress deny for a VM interface. This is configuration analysis, never a reachability test.
+
+class Verdict:
+    ALLOWED = "ALLOWED"
+    BLOCKED = "BLOCKED"
+    UNCERTAIN = "UNCERTAIN"
+    NOT_EVALUATED = "NOT_EVALUATED"
+    NOT_APPLICABLE = "NOT_APPLICABLE"
+
+
+ALL_PROTOCOLS = ("tcp", "udp", "icmp", "sctp", "esp", "ah", "ipip")
+BROAD_PREFIX = {4: 8, 6: 16}        # a public source range at least this wide counts as part of "the internet"
+POLICY_TIERS = ("HIERARCHY", "SYSTEM_REGIONAL", "NETWORK", "NETWORK_REGIONAL")
+_SRC_UNEVALUABLE = ("srcSecureTags", "srcAddressGroups", "srcFqdns", "srcRegionCodes", "srcThreatIntelligences",
+                    "srcNetworks")
+_DEST_UNEVALUABLE = ("destIpRanges", "destAddressGroups", "destFqdns", "destRegionCodes", "destThreatIntelligences")
+EFFECTIVE_CHECKS = frozenset({"GCP-NET-002", "GCP-NET-003", "GCP-NET-004", "GCP-NET-005", "GCP-NET-016",
+                              "GCP-NET-017", "GCP-COMPUTE-001"})
+EFFECTIVE_NOTE = ("Effective verdicts are evaluated from the rules and policies returned by "
+                  "instances.getEffectiveFirewalls for running VMs with an external IP. They describe configuration, "
+                  "not tested reachability.")
+
+
+def firewall_tiers(order):
+    """Evaluation tiers ('VPC' = VPC firewall rules) for a network's enforcement order; None if not recognised."""
+    if order in (None, "", "AFTER_CLASSIC_FIREWALL"):
+        return ["HIERARCHY", "SYSTEM_REGIONAL", "VPC", "NETWORK", "NETWORK_REGIONAL"]
+    if order == "BEFORE_CLASSIC_FIREWALL":
+        return ["HIERARCHY", "SYSTEM_REGIONAL", "NETWORK", "NETWORK_REGIONAL", "VPC"]
+    return None
+
+
+# ---- traffic sets: {protocol: [(low, high), ...]}; protocols without ports use (0, 0) ----
+
+def _merge(ranges):
+    out = []
+    for lo, hi in sorted(ranges):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def traffic_all():
+    return {p: ([(0, 65535)] if p in ("tcp", "udp") else [(0, 0)]) for p in ALL_PROTOCOLS}
+
+
+def traffic_from_entries(entries):
+    """Traffic set for protocol/port entries ({'protocol', 'ports'} dicts). No ports means every port."""
+    out = {}
+    for e in entries:
+        proto = str(e.get("protocol") or "").lower()
+        proto = _PROTOCOL_NUMBERS.get(proto, proto)
+        for p in (ALL_PROTOCOLS if proto in ("all", "") else (proto,)):
+            ranges = (_port_ranges(e.get("ports") or []) or [(0, 65535)]) if p in ("tcp", "udp") else [(0, 0)]
+            out[p] = _merge(out.get(p, []) + ranges)
+    return out
+
+
+def t_and(a, b):
+    out = {}
+    for proto, ra in a.items():
+        hits = [(max(l1, l2), min(h1, h2)) for l1, h1 in ra for l2, h2 in b.get(proto, [])
+                if max(l1, l2) <= min(h1, h2)]
+        if hits:
+            out[proto] = _merge(hits)
+    return out
+
+
+def t_or(a, b):
+    out = {p: list(r) for p, r in a.items()}
+    for proto, rb in b.items():
+        out[proto] = _merge(out.get(proto, []) + list(rb))
+    return out
+
+
+def t_sub(a, b):
+    out = {}
+    for proto, ra in a.items():
+        cur = list(ra)
+        for lo2, hi2 in b.get(proto, []):
+            nxt = []
+            for lo, hi in cur:
+                if hi2 < lo or lo2 > hi:
+                    nxt.append((lo, hi))
+                    continue
+                if lo < lo2:
+                    nxt.append((lo, lo2 - 1))
+                if hi > hi2:
+                    nxt.append((hi2 + 1, hi))
+            cur = nxt
+        if cur:
+            out[proto] = _merge(cur)
+    return out
+
+
+def traffic_entries(traffic):
+    """Traffic set back to protocol/port entries (for display and exposure classification)."""
+    if traffic == traffic_all():
+        return [{"protocol": "all", "ports": []}]
+    out = []
+    for proto, ranges in sorted(traffic.items()):
+        ports = [] if proto not in ("tcp", "udp") or ranges == [(0, 65535)] else \
+            [f"{lo}-{hi}" if lo != hi else str(lo) for lo, hi in ranges]
+        out.append({"protocol": proto, "ports": ports})
+    return out
+
+
+def _ranges_cover(ranges, family):
+    """full | partial | none | unknown: how much of the whole-internet source of an address family these ranges cover.
+    Narrow public ranges (an office address) are not the internet and count as none."""
+    import ipaddress
+    if ("0.0.0.0/0" if family == 4 else "::/0") in ranges:
+        return "full"
+    partial = False
+    for text in ranges:
+        try:
+            net = ipaddress.ip_network(text, strict=False)
+        except ValueError:
+            return "unknown"
+        if net.version != family or net.is_private or net.is_link_local or net.is_loopback:
+            continue
+        if net.prefixlen <= BROAD_PREFIX[family]:
+            partial = True
+    return "partial" if partial else "none"
+
+
+def _rule_cover(rule, family):
+    """full | partial | none | unknown: does the rule's source match the whole internet for this address family?"""
+    if rule["unevaluable"]:
+        return "unknown"
+    nt, ranges = rule.get("network_type"), rule["ranges"]
+    if nt in ("NON_INTERNET", "INTRA_VPC", "VPC_NETWORKS"):
+        return "none" if not ranges else "unknown"
+    if nt == "INTERNET":
+        return "full" if not ranges else "unknown"
+    if not ranges:
+        return "none" if rule.get("internal_only") else "unknown"
+    return _ranges_cover(ranges, family)
+
+
+def _vpc_rules(response, nic):
+    out = []
+    for r in response.get("firewalls") or []:
+        if r.get("disabled") or (r.get("direction") or "INGRESS") != "INGRESS":
+            continue
+        net_project, net = _net_ref(r.get("network"))
+        props = {"network": net, "network_project": net_project, "target_tags": r.get("targetTags") or [],
+                 "target_service_accounts": r.get("targetServiceAccounts") or []}
+        if not rule_applies_to_vm(props, nic):
+            continue
+
+        def entries(items):
+            return [{"protocol": str(a.get("IPProtocol") or "").lower(), "ports": a.get("ports") or []} for a in items or []]
+
+        allowed, denied = entries(r.get("allowed")), entries(r.get("denied"))
+        out.append({"tier": "VPC", "name": r.get("name") or "(unnamed)", "priority": int(r.get("priority", 1000)),
+                    "action": "allow" if allowed else "deny", "traffic": traffic_from_entries(allowed or denied),
+                    "ranges": r.get("sourceRanges") or [], "network_type": None, "unevaluable": False,
+                    "internal_only": bool(r.get("sourceTags") or r.get("sourceServiceAccounts")), "policy": ""})
+    return out
+
+
+def _policy_rule_targets_nic(rule, nic):
+    accounts = rule.get("targetServiceAccounts") or []
+    if accounts and not set(accounts) & set(nic["sa_emails"]):
+        return False
+    networks = rule.get("targetResources") or []
+    if networks:
+        return any(_net_ref(n)[1] == nic["network_ref"][1] for n in networks)
+    return True        # secure-tag targets are resolved by the API, which returns only rules that target this VM
+
+
+def _policy_rules(policy, tier, nic):
+    out = []
+    for r in policy.get("rules") or []:
+        if r.get("disabled") or (r.get("direction") or "INGRESS") != "INGRESS":
+            continue
+        if r.get("kind") == "compute#packetMirroringRule" or not _policy_rule_targets_nic(r, nic):
+            continue
+        match = r.get("match") or {}
+        entries = [{"protocol": str(c.get("ipProtocol") or "").lower(), "ports": c.get("ports") or []}
+                   for c in match.get("layer4Configs") or []]
+        network_type = match.get("srcNetworkType")
+        context = match.get("srcNetworkContext")
+        if network_type in (None, "", "UNSPECIFIED"):
+            network_type = None if context in (None, "", "UNSPECIFIED") else context
+        unevaluable = (any(match.get(k) for k in _SRC_UNEVALUABLE + _DEST_UNEVALUABLE)
+                       or (context not in (None, "", "UNSPECIFIED") and context != network_type))
+        out.append({"tier": tier, "name": r.get("ruleName") or f"priority {r.get('priority')}",
+                    "priority": int(r.get("priority", 0)), "action": str(r.get("action") or "").lower(),
+                    "traffic": traffic_from_entries(entries) if entries else traffic_all(),
+                    "ranges": match.get("srcIpRanges") or [], "network_type": network_type,
+                    "unevaluable": unevaluable, "internal_only": False,
+                    "policy": policy.get("shortName") or policy.get("displayName") or policy.get("name") or ""})
+    return out
+
+
+class _Walk:
+    """Traffic state while walking the tiers for one address family."""
+
+    def __init__(self):
+        self.remaining = traffic_all()
+        self.allowed, self.blocked, self.uncertain = {}, {}, {}
+        self.taint_block, self.taint_allow = {}, {}      # earlier rules that might have blocked / allowed this traffic
+        self.decisions, self.notes = [], []
+
+    def clone(self):
+        c = _Walk()
+        for name in ("remaining", "allowed", "blocked", "uncertain", "taint_block", "taint_allow"):
+            setattr(c, name, {p: list(r) for p, r in getattr(self, name).items()})
+        c.decisions, c.notes = list(self.decisions), list(self.notes)
+        return c
+
+
+def _walk_rules(rules, state, family):
+    """Apply rules (already in evaluation order) to the traffic that is still undecided."""
+    for rule in rules:
+        hit = t_and(rule["traffic"], state.remaining)
+        cover = _rule_cover(rule, family)
+        if not hit or cover == "none":
+            continue
+        label = f"{rule['tier']} {rule['policy'] + ' ' if rule['policy'] else ''}rule {rule['name']} (priority {rule['priority']})"
+        action = rule["action"]
+        if cover in ("partial", "unknown"):
+            if cover == "unknown":
+                state.notes.append(f"{label} could not be matched against an internet source")
+            # A rule that matches only part of the internet (or cannot be matched) decides nothing for the whole
+            # internet, but whatever a later rule decides about the same traffic is then uncertain.
+            if action == "allow":
+                state.taint_allow = t_or(state.taint_allow, hit)
+            elif action == "deny":
+                state.taint_block = t_or(state.taint_block, hit)
+            elif action != "goto_next":
+                state.taint_block = t_or(state.taint_block, hit)
+                state.taint_allow = t_or(state.taint_allow, hit)
+            continue
+        if action == "goto_next":
+            continue
+        if action == "allow":
+            state.allowed = t_or(state.allowed, t_sub(hit, state.taint_block))
+            state.uncertain = t_or(state.uncertain, t_and(hit, state.taint_block))
+            state.decisions.append(("allow", label, hit))
+        elif action == "deny":
+            state.blocked = t_or(state.blocked, t_sub(hit, state.taint_allow))
+            state.uncertain = t_or(state.uncertain, t_and(hit, state.taint_allow))
+            state.decisions.append(("deny", label, hit))
+        else:                                    # apply_security_profile_group or an unknown action
+            state.uncertain = t_or(state.uncertain, hit)
+            state.notes.append(f"{label} hands the traffic to a security profile whose decision is not read")
+            state.decisions.append(("profile", label, hit))
+        state.remaining = t_sub(state.remaining, hit)
+
+
+def _walk_tier(tier, rules, policies, state, family):
+    if tier == "VPC":
+        _walk_rules(sorted(rules, key=lambda r: (r["priority"], 0 if r["action"] == "deny" else 1)), state, family)
+        return
+    if len(policies) <= 1:
+        for _prio, p in policies:
+            _walk_rules(sorted(p, key=lambda r: r["priority"]), state, family)
+        return
+    prios = [prio for prio, _p in policies]
+    if tier in ("SYSTEM_REGIONAL", "NETWORK_REGIONAL") and None not in prios and len(set(prios)) == len(prios):
+        for _prio, p in sorted(policies, key=lambda x: x[0]):          # association priority: lower first
+            _walk_rules(sorted(p, key=lambda r: r["priority"]), state, family)
+        return
+    # More than one policy in this tier and no established order between them (for hierarchical policies the response
+    # does not say which is the organization and which a folder). Traffic one policy decides while the others pass it
+    # on is decided either way; traffic they decide differently is uncertain.
+    results = []
+    for _prio, p in policies:
+        s = state.clone()
+        _walk_rules(sorted(p, key=lambda r: r["priority"]), s, family)
+        results.append(s)
+    new_allow, new_deny, new_unsure = {}, {}, {}
+    for s in results:
+        new_allow = t_or(new_allow, t_sub(s.allowed, state.allowed))
+        new_deny = t_or(new_deny, t_sub(s.blocked, state.blocked))
+        new_unsure = t_or(new_unsure, t_sub(s.uncertain, state.uncertain))
+    only_allow = t_sub(new_allow, t_or(new_deny, new_unsure))
+    only_deny = t_sub(new_deny, t_or(new_allow, new_unsure))
+    everything = t_or(t_or(new_allow, new_deny), new_unsure)
+    state.allowed, state.blocked = t_or(state.allowed, only_allow), t_or(state.blocked, only_deny)
+    state.uncertain = t_or(state.uncertain, t_sub(everything, t_or(only_allow, only_deny)))
+    state.remaining = t_sub(state.remaining, everything)
+    for s in results:
+        state.taint_block = t_or(state.taint_block, s.taint_block)
+        state.taint_allow = t_or(state.taint_allow, s.taint_allow)
+        state.decisions += [d for d in s.decisions if d not in state.decisions]
+        state.notes += [n for n in s.notes if n not in state.notes]
+    if t_sub(everything, t_or(only_allow, only_deny)):
+        state.notes.append(f"{len(policies)} {tier} policies have no established order between them")
+
+
+def evaluate_effective_ingress(response, order, nic, family):
+    """Walk one interface's effective firewall response for the whole-internet source of an address family (4 or 6).
+
+    Returns None when the network's enforcement order is not recognised, else a _Walk holding the traffic that is
+    allowed, blocked or uncertain, the deciding rules and notes."""
+    tiers = firewall_tiers(order)
+    if tiers is None:
+        return None
+    state = _Walk()
+    by_tier, unplaced = {t: [] for t in POLICY_TIERS}, []
+    for policy in response.get("firewallPolicys") or []:
+        kind = policy.get("type")
+        rules = _policy_rules(policy, kind or "UNSPECIFIED", nic)
+        if kind in by_tier:
+            prio = policy.get("priority")
+            by_tier[kind].append((prio if isinstance(prio, int) else None, rules))
+        else:
+            unplaced += rules
+    for rule in unplaced:             # no documented position: whatever it could match is uncertain
+        if rule["action"] == "goto_next":
+            continue
+        hit = t_and(rule["traffic"], state.remaining)
+        if hit and _rule_cover(rule, family) != "none":
+            state.taint_block, state.taint_allow = t_or(state.taint_block, hit), t_or(state.taint_allow, hit)
+            state.notes.append(f"policy type {rule['tier']} has no documented place in the evaluation order")
+    vpc = _vpc_rules(response, nic)
+    for tier in tiers:
+        _walk_tier(tier, vpc if tier == "VPC" else [], by_tier.get(tier, []), state, family)
+    rest = state.remaining                                   # implied ingress deny for a VM interface
+    state.blocked = t_or(state.blocked, t_sub(rest, state.taint_allow))
+    state.uncertain = t_or(state.uncertain, t_and(rest, state.taint_allow))
+    state.decisions.append(("deny", "the implied ingress deny", rest))
+    state.remaining = {}
+    return state
+
+
+def _deciders(decisions, kinds, traffic, limit=3):
+    seen = []
+    for kind, label, hit in decisions:
+        if kind in kinds and t_and(hit, traffic) and label not in seen:
+            seen.append(label)
+    return ", ".join(seen[:limit]) + (f" (+{len(seen) - limit} more)" if len(seen) > limit else "")
+
+
+def nic_verdict(response, order, nic, traffic, families, expect=()):
+    """(verdict, detail) for internet traffic opened by a configured rule, on one interface.
+
+    `expect`: names of configured VPC rules that should be in the response. A missing one means the response and the
+    configuration disagree, so the verdict is UNCERTAIN rather than a decision based on an incomplete picture."""
+    returned = {r.get("name") for r in response.get("firewalls") or []}
+    missing = [n for n in expect if n not in returned]
+    verdicts, details = [], []
+    for family in families:
+        walk = evaluate_effective_ingress(response, order, nic, family)
+        if walk is None:
+            return Verdict.NOT_EVALUATED, f"the network firewall policy enforcement order {order!r} is not recognised"
+        label = f"IPv{family}"
+        notes = "; ".join(dict.fromkeys(walk.notes))
+        if t_and(traffic, walk.allowed):
+            verdicts.append(Verdict.ALLOWED)
+            details.append(f"{label}: allowed by {_deciders(walk.decisions, ('allow',), traffic)}")
+        elif t_and(traffic, walk.uncertain):
+            verdicts.append(Verdict.UNCERTAIN)
+            details.append(f"{label}: uncertain" + (f" ({notes})" if notes else ""))
+        else:
+            verdicts.append(Verdict.BLOCKED)
+            details.append(f"{label}: blocked by {_deciders(walk.decisions, ('deny',), traffic)}")
+    if missing and Verdict.ALLOWED not in verdicts:
+        return Verdict.UNCERTAIN, (f"the effective response does not include configured rule(s) {', '.join(missing)}; "
+                                   + "; ".join(details))
+    for v in (Verdict.ALLOWED, Verdict.UNCERTAIN):
+        if v in verdicts:
+            return v, "; ".join(details)
+    return (Verdict.BLOCKED if verdicts else Verdict.NOT_APPLICABLE), "; ".join(details)
+
+
+def aggregate_verdicts(verdicts):
+    for v in (Verdict.ALLOWED, Verdict.UNCERTAIN, Verdict.NOT_EVALUATED, Verdict.BLOCKED):
+        if v in verdicts:
+            return v
+    return Verdict.NOT_APPLICABLE
+
+
+def _effective_firewalls(project, credentials):
+    """Effective firewall responses for every external-IP interface of a running VM, plus each network's enforcement
+    order. Read once per project. Never raises: a failed read is recorded per interface."""
+    def load():
+        out = {"evals": {}, "orders": {}, "orders_issue": None, "vm_issue": None, "vms": None}
+        vms, vm_issue = _vm_summaries(project, credentials)
+        out["vms"], out["vm_issue"] = vms, vm_issue
+        inv = _net_inventory(project, credentials)
+        if inv["networks"] is None:
+            out["orders_issue"] = inv["errors"].get("networks")
+        else:
+            out["orders"] = {n.name: (n.network_firewall_policy_enforcement_order or "") for n in inv["networks"]}
+        targets = [(vm, nic) for vm in vms or [] if vm["state"] == "running" for nic in vm["nics"] if nic["external"]]
+        if not targets:
+            return out
+        compute = build("compute", "v1", credentials=credentials)
+        for vm, nic in targets:
+            key = (vm["zone"], vm["name"], nic["name"])
+            try:
+                request = compute.instances().getEffectiveFirewalls(
+                    project=project, zone=vm["zone"], instance=vm["name"], networkInterface=nic["name"])
+                out["evals"][key] = {"response": api_call(request.execute), "issue": None}
+            except Exception as exc:
+                out["evals"][key] = {"response": None, "issue": issue_from_exception(exc, vm["name"])}
+        return out
+    return _MEMO.get(("effective_fw", id(credentials), project), load)
+
+
+def _nic_context(vm, nic):
+    return {"network_refs": {nic["network_ref"]}, "network_ref": nic["network_ref"], "tags": vm["tags"],
+            "sa_emails": vm["sa_emails"], "vm": vm["name"], "nic": nic["name"]}
+
+
+def effective_for_traffic(eff, vms, traffic, families, network=None, include=None, expect=()):
+    """(verdict, detail, issue) for traffic opened to the internet, over the external-IP interfaces of the running VMs
+    in `vms`. `network` = (name, project or None) limits interfaces; `include(nic context)` filters further."""
+    if eff["vms"] is None:
+        return Verdict.NOT_EVALUATED, "the VM inventory could not be read", eff["vm_issue"]
+    if eff["orders_issue"] is not None:
+        return (Verdict.NOT_EVALUATED, "the network list could not be read, so the enforcement order is unknown",
+                eff["orders_issue"])
+    verdicts, lines, first_issue = [], [], None
+    for vm in vms:
+        if vm["state"] != "running":
+            continue
+        for nic in vm["nics"]:
+            if not nic["external"]:
+                continue
+            if network and not (nic["network_ref"][1] == network[0] and network[1] in (None, nic["network_ref"][0])):
+                continue
+            ctx = _nic_context(vm, nic)
+            if include and not include(ctx):
+                continue
+            entry = eff["evals"].get((vm["zone"], vm["name"], nic["name"]))
+            if entry is None or entry["issue"] is not None:
+                issue = entry["issue"] if entry else CollectionIssue(
+                    ErrorKind.OTHER, "effective firewalls were not read for this interface", vm["name"])
+                first_issue = first_issue or issue
+                verdicts.append(Verdict.NOT_EVALUATED)
+                lines.append(f"{vm['name']}/{nic['name']}: NOT_EVALUATED ({issue.comment})")
+                continue
+            verdict, detail = nic_verdict(entry["response"], eff["orders"].get(nic["network_ref"][1], ""), ctx,
+                                          traffic, families, expect)
+            verdicts.append(verdict)
+            lines.append(f"{vm['name']}/{nic['name']}: {verdict} ({detail})")
+    if not verdicts:
+        return Verdict.NOT_APPLICABLE, "no running VM with an external IP is affected", None
+    counts = ", ".join(f"{v} {verdicts.count(v)}" for v in dict.fromkeys(verdicts))
+    summary = (f"{len(verdicts)} interface(s) evaluated per the policies the API returned ({counts}): "
+               + " | ".join(lines[:4]) + (f" | +{len(lines) - 4} more" if len(lines) > 4 else ""))
+    return aggregate_verdicts(verdicts), summary, first_issue
+
+
+def rule_families(ranges):
+    return [f for f, text in ((4, "0.0.0.0/0"), (6, "::/0")) if text in ranges]
+
+
+def attach_rule_verdict(res, eff, rule, vms):
+    """Effective verdict of a configured internet-open VPC rule over the running external-IP VMs it applies to."""
+    traffic = traffic_from_entries(rule["allowed"])
+    applicable = [v for v in vms if rule_applies_to_vm(rule, v)]
+    verdict, detail, issue = effective_for_traffic(
+        eff, applicable, traffic, rule_families(rule["source_ranges"]),
+        network=(rule["network"], rule["network_project"]), expect=(rule["name"],))
+    res.properties["effective_verdict"], res.properties["effective_detail"] = verdict, detail
+    if issue is not None:
+        res.errors["effective_verdict"] = issue
+
+
+def attach_vm_verdict(res, eff, vm, rules):
+    """Effective verdict for a VM over the traffic behind its most serious configured exposure: the rules that open
+    all or administrative ports if there are any (what GCP-COMPUTE-001 fails on), else application ports, else all."""
+    for level in (("all", "admin"), ("custom",)):
+        serious = [r for r in rules if exposure_class(r["allowed"]) in level]
+        if serious:
+            rules = serious
+            break
+    traffic, families = {}, set()
+    for r in rules:
+        traffic = t_or(traffic, traffic_from_entries(r["allowed"]))
+        families.update(rule_families(r["source_ranges"]))
+    verdict, detail, issue = effective_for_traffic(eff, [vm], traffic, sorted(families),
+                                                   expect=tuple(r["name"] for r in rules))
+    res.properties["effective_verdict"], res.properties["effective_detail"] = verdict, detail
+    if issue is not None:
+        res.errors["effective_verdict"] = issue
+
+
+def collect_firewall_policies(project, credentials):
+    """Firewall policy rules (hierarchical, system and network policies) that allow ingress from the whole internet, as
+    returned by the effective firewall API for running VMs with an external IP. Policies that apply to no such VM are
+    not visible to this method and are not listed."""
+    eff = _effective_firewalls(project, credentials)
+    out = Collection()
+    if eff["vms"] is None:
+        out.issues.append(eff["vm_issue"] or CollectionIssue(ErrorKind.OTHER, "The VM inventory was not available"))
+        return out
+    found, failures = {}, []
+    for (zone, vm_name, nic_name), entry in eff["evals"].items():
+        if entry["issue"] is not None:
+            failures.append(entry["issue"])
+            continue
+        vm = next((v for v in eff["vms"] if v["name"] == vm_name and v["zone"] == zone), None)
+        nic = next((n for n in (vm or {}).get("nics", []) if n["name"] == nic_name), None)
+        if not vm or not nic:
+            continue
+        ctx = _nic_context(vm, nic)
+        for policy in entry["response"].get("firewallPolicys") or []:
+            tier = policy.get("type") or "UNSPECIFIED"
+            for rule in _policy_rules(policy, tier, ctx):
+                if rule["action"] != "allow" or all(_rule_cover(rule, f) != "full" for f in (4, 6)):
+                    continue
+                item = found.setdefault((tier, rule["policy"], rule["name"], rule["priority"]),
+                                        {"rule": rule, "vms": {}, "pairs": set()})
+                item["vms"][(vm["zone"], vm["name"])] = vm
+                item["pairs"].add((vm["name"], nic_name))
+    if failures:
+        out.issues.append(CollectionIssue(failures[0].kind, f"{len(failures)} of {len(eff['evals'])} VM interface(s) "
+                                                            f"could not be evaluated: {failures[0].message}"))
+    for (tier, policy, name, priority), item in sorted(found.items(), key=lambda kv: tuple(map(str, kv[0]))):
+        rule = item["rule"]
+        families = [f for f in (4, 6) if _rule_cover(rule, f) == "full"]
+        vms = list(item["vms"].values())
+        verdict, detail, issue = effective_for_traffic(
+            eff, vms, rule["traffic"], families, include=lambda ctx, pairs=item["pairs"]: (ctx["vm"], ctx["nic"]) in pairs)
+        entries = traffic_entries(rule["traffic"])
+        res = _resource(project, "firewall_policy_rule", f"{policy or tier}/{name}", "compute.instances.getEffectiveFirewalls",
+                        policy=policy or "(unnamed)", policy_type=tier, rule=name, priority=priority,
+                        sources=", ".join(rule["ranges"]) or (rule["network_type"] or "-"), entries=entries,
+                        exposure="all" if allows_all_traffic(entries) else exposure_class(entries),
+                        vms=sorted(v["name"] for v in vms), effective_verdict=verdict, effective_detail=detail)
+        if issue is not None:
+            res.errors["effective_verdict"] = issue
+        out.resources.append(res)
+    return out
+
+
+@register_check(
+    id="GCP-NET-017", name="Firewall policy rule allows internet ingress to administrative, database or all ports",
+    category="Network", subcategory="Firewall Policies", resource_types=("firewall_policy_rule",),
+    severity=Severity.HIGH, confidence="MEDIUM",
+    description="A hierarchical, system or network firewall policy rule that applies to a running VM with an external IP "
+                "allows ingress from 0.0.0.0/0 or ::/0 to all ports, SSH, RDP or a database or management port. Policy "
+                "rules are seen only when they apply to such a VM, and only as far as the effective firewall API returns "
+                "them. The effective verdict (whether a higher rule decides first) is reported separately. Reachability "
+                "is not verified.",
+    why_it_matters="Policy rules sit above or beside VPC rules and can open a VM to the internet without any VPC rule saying so.",
+    evidence_requirements="Effective firewalls from compute instances.getEffectiveFirewalls for running VM interfaces "
+                          "with an external IP.",
+    remediation="Narrow the source ranges of the policy rule, or use Identity-Aware Proxy for administration.")
+def check_policy_rule_internet(res):
+    p = res.properties
+    if p["exposure"] not in ("all", "admin"):
+        return CheckResult(Status.PASS)
+    severity = Severity.CRITICAL if p["exposure"] == "all" else Severity.HIGH
+    what = "all ports" if p["exposure"] == "all" else "administrative or database ports"
+    return CheckResult(
+        Status.FAIL, f"{p['policy_type']} policy {p['policy']} rule {p['rule']} (priority {p['priority']}) allows "
+                     f"internet ingress to {what}; it applies to running VM(s) with an external IP "
+                     f"({_brief(p['vms'], 4)}). Effective reachability is not verified.",
+        evidence_for(res, "policy_type", "policy", "rule", "priority", "sources", "entries", "vms"),
+        confidence="MEDIUM", severity=severity)
+
+
+def render_firewall_policy(i, r, sev, st, cm):
+    p = r.properties
+    return [i, r.project, p["policy"], p["policy_type"], p["rule"], p["priority"], "ALLOW", p["sources"],
+            _format_entries(p["entries"]), _brief(p["vms"], 4), p["effective_verdict"], p["effective_detail"],
+            sev, st, cm, ""]
+
+
+def _apply_effective_context(check, res, result):
+    """Carry the effective verdict next to a configured firewall finding, without changing its status or comment."""
+    verdict = res.properties.get("effective_verdict")
+    if verdict and check.id in EFFECTIVE_CHECKS and result.status in (Status.FAIL, Status.WARNING) and not result.verdict:
+        result.verdict = verdict
+        detail = res.properties.get("effective_detail") or ""
+        result.note = (result.note + " " if result.note else "") + f"Effective firewall verdict: {verdict}. {detail}".strip()
+
+
+# ---------------------------------------------------------------------------
+# Cloud Asset Inventory: public IAM sweep (project scope)
+# ---------------------------------------------------------------------------
+# searchAllIamPolicies returns the IAM policy set directly on each resource inside the scope. Inherited policies are not
+# expanded, so a project-scope sweep says nothing about folder or organization policies. Google documents IAM policy
+# data as delayed by about 36 hours.
+
+CAI_FRESHNESS = ("Cloud Asset Inventory IAM data can lag the live policy by about 36 hours (documented), so a binding "
+                 "changed recently may not be reflected.")
+CAI_SCOPE_NOTE = ("Project scope only: policies on folders or the organization, asset types Cloud Asset Inventory cannot "
+                  "search, and resource types already assessed by a direct check are not covered. " + CAI_FRESHNESS)
+# Asset types an existing direct check assesses from the live API: not reported again from the sweep.
+CAI_COVERED_TYPES = {
+    "cloudresourcemanager.googleapis.com/Project": "GCP-IAM-001",
+    "storage.googleapis.com/Bucket": "GCP-STORAGE-001",
+    "iam.googleapis.com/ServiceAccount": "GCP-IAM-014",
+    "compute.googleapis.com/Snapshot": "GCP-COMPUTE-011",
+    "compute.googleapis.com/Image": "GCP-COMPUTE-011",
+    "run.googleapis.com/Service": "GCP-RUN-001",
+}
+
+# What a public grant of a role lets anyone do: control (administer, change IAM, read secrets, decrypt), data (read or
+# write data), low (metadata, browsing or an intentionally public endpoint). Anything else is unknown.
+PUBLIC_ROLE_CLASS = {
+    "roles/owner": "control", "roles/editor": "control", "roles/secretmanager.secretAccessor": "control",
+    "roles/cloudkms.cryptoKeyDecrypter": "control", "roles/cloudkms.cryptoKeyEncrypterDecrypter": "control",
+    "roles/bigquery.dataOwner": "control", "roles/iam.serviceAccountTokenCreator": "control",
+    "roles/iam.serviceAccountUser": "control",
+    "roles/viewer": "data", "roles/bigquery.dataViewer": "data", "roles/bigquery.dataEditor": "data",
+    "roles/bigquery.user": "data", "roles/bigquery.jobUser": "data", "roles/pubsub.subscriber": "data",
+    "roles/pubsub.publisher": "data", "roles/pubsub.editor": "data", "roles/artifactregistry.reader": "data",
+    "roles/artifactregistry.writer": "data", "roles/cloudfunctions.developer": "data",
+    "roles/spanner.databaseReader": "data", "roles/spanner.databaseUser": "data",
+    "roles/pubsub.viewer": "low", "roles/cloudfunctions.invoker": "low", "roles/cloudfunctions.viewer": "low",
+    "roles/secretmanager.viewer": "low", "roles/bigquery.metadataViewer": "low", "roles/cloudkms.viewer": "low",
+    "roles/cloudkms.publicKeyViewer": "low", "roles/browser": "low", "roles/run.invoker": "low",
+}
+_SECRET_PERMISSIONS = ("secretmanager.versions.access", "cloudkms.cryptoKeyVersions.useToDecrypt",
+                       "iam.serviceAccounts.getAccessToken", "iam.serviceAccounts.actAs",
+                       "iam.serviceAccountKeys.create", "iam.serviceAccounts.signBlob", "iam.serviceAccounts.signJwt")
+_CONTROL_SUFFIXES = (".setIamPolicy", ".delete")
+_DATA_SUFFIXES = (".getData", ".updateData", ".create", ".update", ".publish", ".consume", ".insert", ".write",
+                  ".uploadArtifacts", ".downloadArtifacts", ".get", ".list")
+
+
+def classify_permissions(permissions):
+    """control | data | low for a custom role's permissions, or 'unknown' when they could not be read."""
+    if not permissions:
+        return "unknown"
+    if any(p == "*" or p.endswith("*") or p in _SECRET_PERMISSIONS or p.endswith(_CONTROL_SUFFIXES) for p in permissions):
+        return "control"
+    if any(p.endswith(_DATA_SUFFIXES) for p in permissions):
+        return "data"
+    return "low"
+
+
+def classify_public_role(role, permissions=None):
+    """Role class for a public grant: from the table for predefined roles, 'control' for predefined administrator
+    roles, by permissions for custom roles whose definition could be read, else 'unknown'."""
+    if role in PUBLIC_ROLE_CLASS:
+        return PUBLIC_ROLE_CLASS[role]
+    if role.startswith("roles/") and role.lower().endswith(("admin", ".owner")):
+        return "control"
+    if role.startswith(("projects/", "organizations/")):
+        return classify_permissions(permissions)
+    return "unknown"
+
+
+def collect_public_iam_sweep(project, credentials):
+    """Public (allUsers / allAuthenticatedUsers) bindings from Cloud Asset Inventory for one project.
+
+    One search per public principal, every page. Each binding is then checked client-side for an exact public
+    principal, because the server matches text (including conditions), not principals."""
+    searcher = build("cloudasset", "v1", credentials=credentials).v1()
+    found, errors = {}, []
+    for member in PUBLIC_PRINCIPALS:
+        try:
+            request = searcher.searchAllIamPolicies(scope=f"projects/{project}", query=f"policy:{member}", pageSize=500)
+            for item in paged_execute(searcher, request, "results", next_method="searchAllIamPolicies_next"):
+                resource, asset_type = item.get("resource", ""), item.get("assetType", "")
+                for b in (item.get("policy") or {}).get("bindings") or []:
+                    cond = b.get("condition") or {}
+                    for m in b.get("members") or []:
+                        if m in PUBLIC_PRINCIPALS:
+                            found[(resource, b.get("role", ""), m, cond.get("title") or "", cond.get("expression") or "")] = \
+                                (asset_type, bool(cond), cond)
+        except Exception as exc:
+            errors.append(exc)
+    if len(errors) == len(PUBLIC_PRINCIPALS):
+        raise errors[0]
+    out = Collection()
+    sweep = _resource(project, "cai_sweep", "public-iam-sweep", "cloudasset.assets.searchAllIamPolicies",
+                      scope=f"projects/{project}", total=len(found), covered=0, reported=0, note=CAI_SCOPE_NOTE)
+    out.resources.append(sweep)
+    if errors:
+        issue = issue_from_exception(errors[0], "public IAM sweep")
+        sweep.errors["sweep"] = issue
+    iam = None
+    for key in sorted(found, key=lambda k: tuple(map(str, k))):
+        resource, role, member, _title, _expr = key
+        asset_type, conditional, cond = found[key]
+        covered = CAI_COVERED_TYPES.get(asset_type)
+        permissions, role_issue = None, None
+        if not covered and role.startswith(("projects/", "organizations/")):
+            iam = iam or build("iam", "v1", credentials=credentials)
+            info = _MEMO.get(("role", id(credentials), role), lambda r=role, c=iam: _fetch_role(c, r))
+            permissions, role_issue = info.permissions, info.issue
+        res = _resource(project, "cai_public_binding", f"{resource}|{role}|{member}|{_title}",
+                        "cloudasset.assets.searchAllIamPolicies", resource=resource, asset_type=asset_type, role=role,
+                        member=member, conditional=conditional,
+                        condition=cond.get("title") or ("Yes" if conditional else "No"),
+                        condition_expression=cond.get("expression"), covered_by=covered,
+                        role_class=None if covered else classify_public_role(role, permissions), role_issue=role_issue)
+        out.resources.append(res)
+        sweep.properties["covered" if covered else "reported"] += 1
+    return out
+
+
+def _cap_medium(severity):
+    return severity if Severity.RANK[severity] <= Severity.RANK[Severity.MEDIUM] else Severity.MEDIUM
+
+
+@register_check(
+    id="GCP-IAM-017", name="Public principal in a resource IAM policy (Cloud Asset Inventory)",
+    category="IAM", subcategory="Public Access", resource_types=("cai_public_binding", "cai_sweep"),
+    severity=Severity.HIGH, confidence="MEDIUM",
+    description="Cloud Asset Inventory (project scope) shows allUsers or allAuthenticatedUsers in the IAM policy of a "
+                "resource whose type has no direct check. Types assessed directly (project, bucket, service account, "
+                "snapshot, image, Cloud Run service) are left to those checks. Severity follows what the role allows: "
+                "administrative, impersonation or secret-reading roles are Critical, known data roles are High; "
+                "metadata-only or intentionally public roles and unknown or unreadable custom roles are at most Medium. "
+                "A conditional binding is never treated as unconditional. " + CAI_SCOPE_NOTE,
+    why_it_matters="Anyone on the internet (allUsers) or anyone with a Google account (allAuthenticatedUsers) can use "
+                   "the role on that resource.",
+    evidence_requirements="Cloud Asset Inventory searchAllIamPolicies (project scope) and, for custom roles, iam roles.get.",
+    remediation="Remove the public principal from the resource's IAM policy unless public access is intended.")
+def check_cai_public_binding(res):
+    p = res.properties
+    if res.type == "cai_sweep":
+        issue = res.errors.get("sweep")
+        if issue:
+            return CheckResult(issue.status, f"The public IAM sweep is incomplete, so bindings may be missing: "
+                                             f"{issue.comment}")
+        if p["reported"]:
+            return CheckResult(Status.NOT_APPLICABLE, f"{p['reported']} public binding(s) are reported individually")
+        return CheckResult(Status.PASS)
+    if p["covered_by"]:
+        return CheckResult(Status.NOT_APPLICABLE, f"Assessed directly by {p['covered_by']}")
+    cls, member, role = p["role_class"], p["member"], p["role"]
+    who = "anyone on the internet" if member == "allUsers" else "anyone with a Google account"
+    evidence = evidence_for(res, "resource", "asset_type", "role", "member", "condition", "condition_expression")
+    base = f"{member} ({who}) holds {role} on {p['resource']}"
+    stamp = " (Cloud Asset Inventory data, which can be about 36 hours old)"
+    severity = {"control": Severity.CRITICAL, "data": Severity.HIGH}.get(cls, Severity.MEDIUM)
+    if p["conditional"]:
+        return CheckResult(Status.WARNING, f"{base} through conditional binding '{p['condition']}' (condition not "
+                                           f"evaluated), so it is not established that access is open{stamp}",
+                           evidence, confidence="MEDIUM", severity=_cap_medium(severity))
+    if cls in ("control", "data"):
+        what = "administer the resource, impersonate or read secrets" if cls == "control" else "read or write data"
+        return CheckResult(Status.FAIL, f"{base}; the role lets them {what}{stamp}", evidence, confidence="MEDIUM",
+                           severity=severity)
+    if cls == "low":
+        return CheckResult(Status.WARNING, f"{base}; the role is metadata-only or an intentionally public endpoint "
+                                           f"role, so confirm it is meant to be public{stamp}", evidence,
+                           confidence="MEDIUM", severity=Severity.MEDIUM)
+    why = describe_unread_role(role, p["role_issue"]) if p["role_issue"] else \
+        "what the role allows is not known to the scanner"
+    return CheckResult(Status.WARNING, f"{base}; {why}, so the impact is not established{stamp}", evidence,
+                       confidence="LOW", severity=Severity.MEDIUM)
+
+
+def render_public_binding(i, r, sev, st, cm):
+    p = r.properties
+    if r.type == "cai_sweep":
+        return [i, r.project, f"(sweep of {p['scope']})", "-", "-", "-", "-",
+                f"{p['total']} public binding(s): {p['covered']} left to direct checks, {p['reported']} reported here",
+                sev, st, cm, ""]
+    return [i, r.project, p["resource"], p["asset_type"], p["role"], p["member"], p["condition"],
+            p["covered_by"] or "-", sev, st, cm, ""]
+
+
+# ---------------------------------------------------------------------------
+# Cloud SQL (Cloud SQL Admin API v1: instances.list, flags.list)
+# ---------------------------------------------------------------------------
+
+SQL_SECURE_SSL_MODES = ("ENCRYPTED_ONLY", "TRUSTED_CLIENT_CERTIFICATE_REQUIRED")
+# Database flags assessed, by engine. Values are compared case-insensitively ("on"/"off").
+SQL_FLAG_CHECKS = {
+    "local_infile": "MYSQL",
+    "log_connections": "POSTGRES", "log_disconnections": "POSTGRES",
+    "cross db ownership chaining": "SQLSERVER", "contained database authentication": "SQLSERVER",
+}
+SQL_IAM_FLAGS = {"MYSQL": "cloudsql_iam_authentication", "POSTGRES": "cloudsql.iam_authentication"}
+
+
+def sql_engine(version):
+    v = str(version or "").upper()
+    for engine in ("MYSQL", "POSTGRES", "SQLSERVER"):
+        if v.startswith(engine):
+            return engine
+    return "OTHER"
+
+
+def _sql_flag_catalog(credentials, version):
+    """{flag name} the Cloud SQL Admin API lists for a database version, or None if the list could not be read."""
+    def load():
+        try:
+            sql = build("sqladmin", "v1", credentials=credentials)
+            resp = api_call(sql.flags().list(databaseVersion=version).execute)
+            return {f.get("name") for f in resp.get("items") or [] if f.get("name")}
+        except Exception as exc:
+            log.debug("flags.list unavailable for %s: %s", version, describe_error(exc))
+            return None
+    return _MEMO.get(("sql_flags", id(credentials), version), load)
+
+
+def _sql_summary(item):
+    settings = item.get("settings") or {}
+    ipc = settings.get("ipConfiguration") or {}
+    backup = settings.get("backupConfiguration") or {}
+    ipv4 = ipc.get("ipv4Enabled")
+    if ipv4 is None:
+        ipv4 = any(a.get("type") == "PRIMARY" for a in item.get("ipAddresses") or []) if "ipAddresses" in item else None
+    return {
+        "name": item.get("name", ""), "region": item.get("region"), "version": item.get("databaseVersion", ""),
+        "engine": sql_engine(item.get("databaseVersion")), "state": item.get("state", ""),
+        "instance_type": item.get("instanceType", ""), "activation": settings.get("activationPolicy", ""),
+        "tier": settings.get("tier", ""), "public_ip": ipv4,
+        "private_network": ipc.get("privateNetwork") or "",
+        "authorized_networks": [{"name": n.get("name", ""), "value": n.get("value", "")}
+                                for n in ipc.get("authorizedNetworks") or []],
+        "ssl_mode": ipc.get("sslMode"), "require_ssl": ipc.get("requireSsl"),
+        "backups": backup.get("enabled") if "backupConfiguration" in settings else None,
+        "binary_log": backup.get("binaryLogEnabled"), "pitr": backup.get("pointInTimeRecoveryEnabled"),
+        "deletion_protection": settings.get("deletionProtectionEnabled"),
+        "flags": {str(f.get("name", "")).lower(): str(f.get("value", "")) for f in settings.get("databaseFlags") or []},
+        "cmek": (item.get("diskEncryptionConfiguration") or {}).get("kmsKeyName") or "",
+        "addresses": [f"{a.get('type', '?')}:{a.get('ipAddress', '')}" for a in item.get("ipAddresses") or []],
+    }
+
+
+def _sql_instances_raw(project, credentials):
+    """[instance summaries], read once per project (a failure is cached and re-raised)."""
+    def load():
+        sql = build("sqladmin", "v1", credentials=credentials)
+        instances = sql.instances()
+        return [_sql_summary(i) for i in paged_execute(instances, instances.list(project=project), "items")]
+    return _MEMO.get(("sql", id(credentials), project), load)
+
+
+def _sql_instances(project, credentials):
+    """([instance summaries], issue). Never raises."""
+    try:
+        return _sql_instances_raw(project, credentials), None
+    except Exception as exc:
+        return None, issue_from_exception(exc, "Cloud SQL instances")
+
+
+def collect_cloud_sql(project, credentials):
+    instances = _sql_instances_raw(project, credentials)
+    out = Collection()
+    for s in instances:
+        catalog = _sql_flag_catalog(credentials, s["version"]) if s["version"] else None
+        props = {k: v for k, v in s.items() if k not in ("name", "region")}
+        out.resources.append(_resource(project, "cloud_sql_instance", s["name"], "sqladmin.instances.list",
+                                       location=s["region"], flag_catalog=catalog, **props))
+    return out
+
+
+def _sql_stopped(res):
+    p = res.properties
+    return p.get("activation") == "NEVER" or p.get("state") in ("SUSPENDED", "STOPPED")
+
+
+def _sql_exposure(res, result):
+    """A stopped instance accepts no connections until it is started: one step lower, with a note."""
+    if _sql_stopped(res) and result.status in (Status.FAIL, Status.WARNING):
+        result.severity = lower_severity(result.severity or Severity.MEDIUM, 1)
+        result.context = "The instance is not running (activation policy NEVER or suspended); it accepts no " \
+                         "connections until it is started."
+    return result
+
+
+def _is_replica(res):
+    return "REPLICA" in str(res.properties.get("instance_type", "")).upper()
+
+
+def _sql_check(cid, name, subcategory, severity, description, why, remediation, evidence="Cloud SQL instances from "
+               "sqladmin instances.list."):
+    return register_check(id=cid, name=name, category="Cloud SQL", subcategory=subcategory,
+                          resource_types=("cloud_sql_instance",), severity=severity, description=description,
+                          why_it_matters=why, evidence_requirements=evidence, remediation=remediation)
+
+
+@_sql_check("GCP-SQL-001", "Cloud SQL instance has a public IPv4 address", "Network Exposure", Severity.MEDIUM,
+            "The instance has a public IPv4 address (ipv4Enabled). Connections are only accepted from authorized "
+            "networks or through the Cloud SQL Auth Proxy or connectors, so this is exposure, not open access.",
+            "A public address puts the database endpoint on the internet, limited only by authorized networks and "
+            "database authentication.",
+            "Use private IP, or remove the public IP if nothing connects to it directly.")
+def check_sql_public_ip(res):
+    p = res.properties
+    if p["public_ip"] is None:
+        return CheckResult(Status.UNKNOWN, "The IP configuration was not returned")
+    if not p["public_ip"]:
+        return CheckResult(Status.PASS)
+    nets = p["authorized_networks"]
+    if nets:
+        result = CheckResult(Status.WARNING, f"Public IPv4 enabled with {len(nets)} authorized network(s)",
+                             evidence_for(res, "public_ip", "addresses", "authorized_networks"), severity=Severity.MEDIUM)
+    else:
+        result = CheckResult(Status.WARNING, "Public IPv4 enabled with no authorized networks: direct connections are "
+                                             "refused, only the Cloud SQL Auth Proxy and connectors can connect",
+                             evidence_for(res, "public_ip", "addresses"), severity=Severity.LOW,
+                             kind=FindingType.OBSERVATION)
+    return _sql_exposure(res, result)
+
+
+def _broad(cidr):
+    import ipaddress
+    try:
+        net = ipaddress.ip_network(cidr, strict=False)
+    except ValueError:
+        return None
+    if net.prefixlen == 0:
+        return "any"
+    return "broad" if not net.is_private and net.prefixlen <= BROAD_PREFIX[net.version] else "narrow"
+
+
+@_sql_check("GCP-SQL-002", "Cloud SQL authorized network allows the whole internet or a very broad range",
+            "Network Exposure", Severity.HIGH,
+            "An authorized network of 0.0.0.0/0 (FAIL) or a public range of /8 or wider for IPv4 (WARNING) on an "
+            "instance with a public IPv4 address. Database authentication still applies; reachability is not tested.",
+            "Anyone in the range can attempt to connect to the database and try credentials.",
+            "Replace broad authorized networks with the specific addresses that need access, or use the Cloud SQL Auth Proxy.")
+def check_sql_authorized_networks(res):
+    p = res.properties
+    if p["public_ip"] is None:
+        return CheckResult(Status.UNKNOWN, "The IP configuration was not returned")
+    if not p["public_ip"]:
+        return CheckResult(Status.NOT_APPLICABLE, "No public IPv4 address")
+    kinds = {n["value"]: _broad(n["value"]) for n in p["authorized_networks"]}
+    open_all = [v for v, k in kinds.items() if k == "any"]
+    broad = [v for v, k in kinds.items() if k == "broad"]
+    evidence = evidence_for(res, "authorized_networks")
+    if open_all:
+        return _sql_exposure(res, CheckResult(Status.FAIL, f"Authorized network {', '.join(open_all)} admits "
+                                                           f"connections from any address", evidence,
+                                              severity=Severity.HIGH))
+    if broad:
+        return _sql_exposure(res, CheckResult(Status.WARNING, f"Very broad authorized network(s): {', '.join(broad)}",
+                                              evidence, severity=Severity.MEDIUM))
+    if any(k is None for k in kinds.values()):
+        return CheckResult(Status.UNKNOWN, "An authorized network value could not be parsed")
+    return CheckResult(Status.PASS)
+
+
+@_sql_check("GCP-SQL-003", "Cloud SQL does not require encrypted connections", "Transport Encryption", Severity.MEDIUM,
+            "sslMode is ALLOW_UNENCRYPTED_AND_ENCRYPTED (or, with sslMode unset, requireSsl is not true), so direct "
+            "connections may be unencrypted. The Cloud SQL Auth Proxy and connectors always encrypt.",
+            "Unencrypted database connections expose credentials and data to anyone on the path.",
+            "Set sslMode to ENCRYPTED_ONLY (or TRUSTED_CLIENT_CERTIFICATE_REQUIRED).")
+def check_sql_ssl(res):
+    p = res.properties
+    mode, legacy = p["ssl_mode"], p["require_ssl"]
+    evidence = evidence_for(res, "ssl_mode", "require_ssl")
+    if mode in SQL_SECURE_SSL_MODES:
+        if mode == "ENCRYPTED_ONLY" and legacy is True:
+            return CheckResult(Status.UNKNOWN, "sslMode and requireSsl conflict; the effective setting cannot be stated")
+        return CheckResult(Status.PASS)
+    if mode == "ALLOW_UNENCRYPTED_AND_ENCRYPTED" and legacy is True:
+        return CheckResult(Status.UNKNOWN, "sslMode and requireSsl conflict; the effective setting cannot be stated")
+    if mode in (None, "", "SSL_MODE_UNSPECIFIED") and legacy is True:
+        return CheckResult(Status.PASS)
+    public = bool(p["public_ip"])
+    text = (f"Unencrypted connections are allowed (sslMode={mode or 'unset'}, requireSsl={legacy})"
+            + ("" if public else "; the instance has no public IP, so this concerns private network paths"))
+    if public:
+        return _sql_exposure(res, CheckResult(Status.WARNING, text, evidence, severity=Severity.MEDIUM,
+                                              confidence="MEDIUM" if mode is None else "HIGH"))
+    return CheckResult(Status.WARNING, text, evidence, severity=Severity.LOW, kind=FindingType.HARDENING,
+                       confidence="MEDIUM" if mode is None else "HIGH")
+
+
+def _sql_resilience(res, field, what, replica_na=True):
+    p = res.properties
+    if replica_na and _is_replica(res):
+        return CheckResult(Status.NOT_APPLICABLE, "Read replica: configured on the primary instance")
+    value = p[field]
+    if value is None:
+        return CheckResult(Status.UNKNOWN, f"{what} setting was not returned")
+    if value:
+        return CheckResult(Status.PASS)
+    return CheckResult(Status.WARNING, f"{what} is disabled", evidence_for(res, field), severity=Severity.LOW,
+                       kind=FindingType.HARDENING)
+
+
+@_sql_check("GCP-SQL-004", "Cloud SQL automated backups disabled", "Resilience", Severity.LOW,
+            "settings.backupConfiguration.enabled is false. A resilience recommendation, not a vulnerability.",
+            "Without automated backups, data lost to error, corruption or ransomware may not be recoverable.",
+            "Enable automated backups with a retention that meets your recovery objectives.")
+def check_sql_backups(res):
+    return _sql_resilience(res, "backups", "Automated backup")
+
+
+@_sql_check("GCP-SQL-005", "Cloud SQL point-in-time recovery disabled", "Resilience", Severity.LOW,
+            "Point-in-time recovery is off: binary logging for MySQL, pointInTimeRecoveryEnabled for PostgreSQL and "
+            "SQL Server. A resilience recommendation.",
+            "Without point-in-time recovery only the last backup can be restored.",
+            "Enable point-in-time recovery (binary logging on MySQL).")
+def check_sql_pitr(res):
+    p = res.properties
+    if _is_replica(res):
+        return CheckResult(Status.NOT_APPLICABLE, "Read replica: configured on the primary instance")
+    if p["backups"] is False:
+        return CheckResult(Status.NOT_APPLICABLE, "Automated backups are disabled (reported by GCP-SQL-004)")
+    if p["engine"] == "MYSQL":
+        return _sql_resilience(res, "binary_log", "Point-in-time recovery (binary logging)", replica_na=False)
+    if p["engine"] in ("POSTGRES", "SQLSERVER"):
+        return _sql_resilience(res, "pitr", "Point-in-time recovery", replica_na=False)
+    return CheckResult(Status.NOT_APPLICABLE, "Not assessed for this engine")
+
+
+@_sql_check("GCP-SQL-006", "Cloud SQL deletion protection disabled", "Resilience", Severity.LOW,
+            "settings.deletionProtectionEnabled is not true. A resilience recommendation.",
+            "Deletion protection prevents an instance from being deleted by mistake.",
+            "Enable deletion protection on production instances.")
+def check_sql_deletion_protection(res):
+    p = res.properties
+    if p["deletion_protection"] is True:
+        return CheckResult(Status.PASS)
+    return CheckResult(Status.WARNING, "Deletion protection is not enabled", evidence_for(res, "deletion_protection"),
+                       severity=Severity.LOW, kind=FindingType.HARDENING,
+                       confidence="HIGH" if p["deletion_protection"] is False else "MEDIUM")
+
+
+def _sql_flag(res, flag, engine, bad_value):
+    """FAIL-free flag evaluation: WARNING when set to the risky value, UNKNOWN when not set (the API does not return
+    defaults), NOT_APPLICABLE for another engine or when the engine's flag list does not have it."""
+    p = res.properties
+    if p["engine"] != engine:
+        return None, CheckResult(Status.NOT_APPLICABLE, f"Applies to {engine.title()} only")
+    catalog = p.get("flag_catalog")
+    if catalog is not None and flag not in catalog:
+        return None, CheckResult(Status.NOT_APPLICABLE, f"Flag {flag} is not available for {p['version']}")
+    value = p["flags"].get(flag)
+    if value is None:
+        return None, CheckResult(Status.UNKNOWN, f"Flag {flag} is not set on the instance; its default is not returned "
+                                                 f"by the API, so the effective value is not established")
+    return value.strip().lower() == bad_value, None
+
+
+@_sql_check("GCP-SQL-007", "MySQL local_infile is enabled", "Database Flags", Severity.MEDIUM,
+            "The local_infile database flag is explicitly on. When the flag is not set the effective value is not "
+            "returned and the result is UNKNOWN.",
+            "local_infile lets clients load local files into the server, which can be abused to read files.",
+            "Set local_infile to off unless the workload needs it.")
+def check_sql_local_infile(res):
+    bad, result = _sql_flag(res, "local_infile", "MYSQL", "on")
+    if result:
+        return result
+    return CheckResult(Status.WARNING, "local_infile is on", evidence_for(res, "flags"), severity=Severity.MEDIUM) \
+        if bad else CheckResult(Status.PASS)
+
+
+@_sql_check("GCP-SQL-008", "PostgreSQL connection logging is disabled", "Database Flags", Severity.LOW,
+            "log_connections or log_disconnections is explicitly off. Flags that are not set are UNKNOWN.",
+            "Connection logs are needed to investigate who connected to the database and when.",
+            "Set log_connections and log_disconnections to on.")
+def check_sql_pg_logging(res):
+    off, unknown = [], []
+    for flag in ("log_connections", "log_disconnections"):
+        bad, result = _sql_flag(res, flag, "POSTGRES", "off")
+        if result:
+            if result.status == Status.NOT_APPLICABLE:
+                return result
+            unknown.append(flag)
+        elif bad:
+            off.append(flag)
+    if off:
+        return CheckResult(Status.WARNING, f"{', '.join(off)} explicitly off", evidence_for(res, "flags"),
+                           severity=Severity.LOW, kind=FindingType.HARDENING)
+    if unknown:
+        return CheckResult(Status.UNKNOWN, f"{', '.join(unknown)} not set on the instance; the effective value is not "
+                                           f"returned by the API")
+    return CheckResult(Status.PASS)
+
+
+@_sql_check("GCP-SQL-009", "SQL Server risky database flags are enabled", "Database Flags", Severity.MEDIUM,
+            "'cross db ownership chaining' or 'contained database authentication' is explicitly on. Flags that are "
+            "not set are UNKNOWN.",
+            "Both settings weaken the database permission boundary and are recommended off.",
+            "Set cross db ownership chaining and contained database authentication to off.")
+def check_sql_server_flags(res):
+    on, unknown = [], []
+    for flag in ("cross db ownership chaining", "contained database authentication"):
+        bad, result = _sql_flag(res, flag, "SQLSERVER", "on")
+        if result:
+            if result.status == Status.NOT_APPLICABLE:
+                return result
+            unknown.append(flag)
+        elif bad:
+            on.append(flag)
+    if on:
+        return CheckResult(Status.WARNING, f"{', '.join(on)} explicitly on", evidence_for(res, "flags"),
+                           severity=Severity.MEDIUM)
+    if unknown:
+        return CheckResult(Status.UNKNOWN, f"{', '.join(unknown)} not set on the instance; the effective value is not "
+                                           f"returned by the API")
+    return CheckResult(Status.PASS)
+
+
+@_sql_check("GCP-SQL-010", "Cloud SQL IAM database authentication not enabled", "Identity", Severity.LOW,
+            "The IAM database authentication flag (cloudsql_iam_authentication on MySQL, cloudsql.iam_authentication "
+            "on PostgreSQL) is not on. A hardening recommendation; SQL Server is not applicable.",
+            "IAM database authentication replaces long-lived database passwords with IAM identities.",
+            "Enable IAM database authentication and create IAM database users.")
+def check_sql_iam_auth(res):
+    p = res.properties
+    flag = SQL_IAM_FLAGS.get(p["engine"])
+    if not flag:
+        return CheckResult(Status.NOT_APPLICABLE, "IAM database authentication is not available for this engine")
+    catalog = p.get("flag_catalog")
+    if catalog is not None and flag not in catalog:
+        return CheckResult(Status.NOT_APPLICABLE, f"Flag {flag} is not available for {p['version']}")
+    if str(p["flags"].get(flag, "")).lower() == "on":
+        return CheckResult(Status.PASS)
+    return CheckResult(Status.WARNING, f"{flag} is not on", evidence_for(res, "flags"), severity=Severity.LOW,
+                       kind=FindingType.HARDENING, confidence="MEDIUM")
+
+
+@_sql_check("GCP-SQL-011", "Cloud SQL not encrypted with a customer-managed key", "Encryption", Severity.LOW,
+            "No diskEncryptionConfiguration.kmsKeyName. Data is still encrypted at rest with Google-managed keys; "
+            "a CMEK is a control recommendation where key ownership is required.",
+            "A customer-managed key lets you control and revoke access to the data independently of Google.",
+            "Use a Cloud KMS key for instances that hold data with key-ownership requirements.")
+def check_sql_cmek(res):
+    if res.properties["cmek"]:
+        return CheckResult(Status.PASS)
+    return CheckResult(Status.WARNING, "Encrypted with a Google-managed key (no CMEK)", evidence_for(res, "cmek"),
+                       severity=Severity.LOW, kind=FindingType.HARDENING)
+
+
+def render_cloud_sql(i, r, sev, st, cm):
+    p = r.properties
+
+    def yn(v):
+        return UNKNOWN if v is None else v
+    pitr = p["binary_log"] if p["engine"] == "MYSQL" else p["pitr"]
+    iam_flag = SQL_IAM_FLAGS.get(p["engine"])
+    return [i, r.project, r.name, r.location or "-", p["version"], p["state"] or "-", p["tier"] or "-",
+            yn(p["public_ip"]), "Yes" if p["private_network"] else "No", p["ssl_mode"] or (
+                f"requireSsl={p['require_ssl']}" if p["require_ssl"] is not None else "unset"),
+            ", ".join(n["value"] for n in p["authorized_networks"]) or "-", yn(p["backups"]), yn(pitr),
+            yn(p["deletion_protection"]), "CMEK" if p["cmek"] else "Google-managed",
+            (p["flags"].get(iam_flag, "not set") if iam_flag else "n/a"), sev, st, cm, ""]
+
+
+# ---------------------------------------------------------------------------
+# GKE (GKE API v1 control plane only: clusters.list, getServerConfig). Kubernetes RBAC, workloads, network policy
+# objects and runtime state need the Kubernetes API and are not assessed.
+# ---------------------------------------------------------------------------
+
+GKE_NOT_ASSESSED = "Not assessed: needs the Kubernetes API (RBAC, workloads, NetworkPolicy objects, pod security)"
+GKE_BROAD_SCOPES = (FULL_ACCESS_SCOPE,) + BROAD_SCOPES
+
+
+def _enum(value):
+    """Name of a proto enum value (or the value itself for plain strings), '' when unset."""
+    if value is None:
+        return ""
+    name = getattr(value, "name", value)
+    return "" if name in ("", 0) else str(name)
+
+
+def _gke_clusters(project, credentials):
+    """(clusters, missing zones), read once per project. ListClustersResponse.missing_zones lists zones whose clusters
+    may be missing from the response."""
+    def load():
+        client = container_v1.ClusterManagerClient(credentials=credentials)
+        resp = api_call(client.list_clusters, parent=f"projects/{project}/locations/-")
+        return list(resp.clusters), list(getattr(resp, "missing_zones", None) or [])
+    return _MEMO.get(("gke", id(credentials), project), load)
+
+
+def _gke_server_config(project, credentials, location):
+    """(valid master versions, valid node versions, {channel: valid versions}) or None if unreadable."""
+    def load():
+        try:
+            client = container_v1.ClusterManagerClient(credentials=credentials)
+            cfg = api_call(client.get_server_config, name=f"projects/{project}/locations/{location}")
+        except Exception as exc:
+            log.debug("server config unavailable for %s/%s: %s", project, location, describe_error(exc))
+            return None
+        channels = {_enum(c.channel): list(c.valid_versions) for c in getattr(cfg, "channels", None) or []}
+        return list(cfg.valid_master_versions), list(cfg.valid_node_versions), channels
+    return _MEMO.get(("gke_cfg", id(credentials), project, location), load)
+
+
+def _minor(version):
+    parts = str(version or "").split(".")
+    return ".".join(parts[:2]) if len(parts) >= 2 else ""
+
+
+def _missing_zone_issue(missing):
+    return CollectionIssue(ErrorKind.OTHER, f"The GKE API reported {len(missing)} zone(s) it could not read, so "
+                                            f"clusters there may be missing: {', '.join(missing[:6])}")
+
+
+def _cluster_props(c):
+    g = lambda path: get_path(c, path)
+    private_endpoint = g("private_cluster_config.enable_private_endpoint")
+    man = g("master_authorized_networks_config")
+    cidrs = [get_path(b, "cidr_block") for b in (get_path(man, "cidr_blocks") or [])]
+    password = g("master_auth.password")
+    username = g("master_auth.username")
+    cert = g("master_auth.client_certificate")
+    issue_cert = g("master_auth.client_certificate_config.issue_client_certificate")
+    return dict(
+        autopilot=bool(g("autopilot.enabled")), private_endpoint=private_endpoint,
+        endpoint=g("endpoint") or "",
+        authorized_networks=None if man is None else bool(get_path(man, "enabled")), authorized_cidrs=cidrs,
+        network_policy_enabled=g("network_policy.enabled"), datapath=_enum(g("network_config.datapath_provider")),
+        legacy_abac=g("legacy_abac.enabled"),
+        basic_auth=None if g("master_auth") is None else bool(password or username),
+        client_certificate=None if g("master_auth") is None else bool(cert or issue_cert),
+        release_channel=_enum(g("release_channel.channel")),
+        binary_authorization=_enum(g("binary_authorization.evaluation_mode")) or (
+            "" if g("binary_authorization") is None else ("ENABLED" if g("binary_authorization.enabled") else "DISABLED")),
+        secrets_encryption=_enum(g("database_encryption.state")), secrets_key=g("database_encryption.key_name") or "",
+        shielded_nodes=g("shielded_nodes.enabled"),
+        logging_service=g("logging_service") or "", monitoring_service=g("monitoring_service") or "",
+        security_posture=_enum(g("security_posture_config.mode")),
+        master_version=g("current_master_version") or "")
+
+
+def collect_gke(project, credentials):
+    clusters, missing = _gke_clusters(project, credentials)
+    out = Collection()
+    for c in clusters:
+        res = _resource(
+            project, "gke_cluster", c.name, "container.clusters.list", location=c.location,
+            status=_enum(c.status) or str(c.status), nodes=c.current_node_count, version=c.current_master_version,
+            private_nodes=get_path(c, "private_cluster_config.enable_private_nodes"),
+            network_policy=get_path(c, "network_policy.enabled"),
+            workload_pool=get_path(c, "workload_identity_config.workload_pool"), **_cluster_props(c))
+        res.properties["server_config"] = _gke_server_config(project, credentials, c.location) if c.location else None
+        out.resources.append(res)
+    if missing:
+        out.issues.append(_missing_zone_issue(missing))
+    return out
+
+
+def _pool_props(c, pool):
+    cfg = get_path(pool, "config")
+    sa = get_path(cfg, "service_account") or ""
+    return dict(
+        cluster=c.name, autopilot=bool(get_path(c, "autopilot.enabled")), pool=pool.name,
+        version=get_path(pool, "version") or "", status=_enum(get_path(pool, "status")),
+        service_account=sa or "default", default_sa=(not sa or sa == "default" or bool(_DEFAULT_COMPUTE_SA.match(sa))),
+        scopes=list(get_path(cfg, "oauth_scopes") or []), image_type=str(get_path(cfg, "image_type") or ""),
+        metadata_mode=_enum(get_path(cfg, "workload_metadata_config.mode")),
+        workload_identity=bool(get_path(c, "workload_identity_config.workload_pool")),
+        secure_boot=get_path(cfg, "shielded_instance_config.enable_secure_boot"),
+        auto_upgrade=get_path(pool, "management.auto_upgrade"), auto_repair=get_path(pool, "management.auto_repair"))
+
+
+def collect_gke_node_pools(project, credentials):
+    clusters, missing = _gke_clusters(project, credentials)
+    out = Collection()
+    for c in clusters:
+        for pool in get_path(c, "node_pools") or []:
+            res = _resource(project, "gke_node_pool", f"{c.name}/{pool.name}", "container.clusters.list",
+                            location=c.location, **_pool_props(c, pool))
+            res.properties["server_config"] = _gke_server_config(project, credentials, c.location) if c.location else None
+            out.resources.append(res)
+    if missing:
+        out.issues.append(_missing_zone_issue(missing))
+    return out
+
+
+def _gke_check(cid, name, subcategory, severity, rtype, description, why, remediation):
+    return register_check(id=cid, name=name, category="GKE", subcategory=subcategory, resource_types=(rtype,),
+                          severity=severity, description=description, why_it_matters=why,
+                          evidence_requirements="Cluster configuration from container projects.locations.clusters.list.",
+                          remediation=remediation)
+
+
+def _gke_warn(text, res, fields, severity, kind=FindingType.HARDENING, confidence="HIGH"):
+    return CheckResult(Status.WARNING, text, evidence_for(res, *fields), severity=severity, kind=kind,
+                       confidence=confidence)
+
+
+@_gke_check("GCP-GKE-001", "GKE control plane has a public endpoint", "Cluster Networking", Severity.LOW, "gke_cluster",
+            "The private endpoint is not enabled, so the control plane is reachable at a public address. The API still "
+            "requires authentication; this is a hardening recommendation.",
+            "A public control-plane endpoint can be reached by anyone who has, or steals, cluster credentials.",
+            "Enable the private endpoint, or restrict it with authorized networks (GCP-GKE-002).")
+def check_gke_public_endpoint(res):
+    v = res.properties["private_endpoint"]
+    if v is None:
+        return CheckResult(Status.UNKNOWN, "Private cluster configuration was not returned")
+    return CheckResult(Status.PASS) if v else _gke_warn("The control plane has a public endpoint", res,
+                                                        ("private_endpoint", "endpoint"), Severity.LOW)
+
+
+@_gke_check("GCP-GKE-002", "GKE control plane is not restricted by authorized networks", "Cluster Networking",
+            Severity.MEDIUM, "gke_cluster",
+            "On a public endpoint, authorized networks are off (WARNING) or include 0.0.0.0/0 (FAIL, Medium: the API "
+            "still requires authentication).",
+            "Without authorized networks the control plane accepts connection attempts from any address.",
+            "Enable master authorized networks with the address ranges administrators use.")
+def check_gke_authorized_networks(res):
+    p = res.properties
+    if p["private_endpoint"]:
+        return CheckResult(Status.NOT_APPLICABLE, "Private endpoint only")
+    if p["authorized_networks"] is None:
+        return CheckResult(Status.UNKNOWN, "Authorized networks configuration was not returned")
+    if not p["authorized_networks"]:
+        return _gke_warn("Authorized networks are not enabled on a public control-plane endpoint", res,
+                         ("authorized_networks", "private_endpoint"), Severity.MEDIUM, kind=FindingType.POTENTIAL)
+    if "0.0.0.0/0" in p["authorized_cidrs"]:
+        return CheckResult(Status.FAIL, "Authorized networks include 0.0.0.0/0, which admits every address",
+                           evidence_for(res, "authorized_cidrs"), severity=Severity.MEDIUM)
+    return CheckResult(Status.PASS)
+
+
+@_gke_check("GCP-GKE-003", "GKE network policy enforcement is not enabled", "Cluster Networking", Severity.MEDIUM,
+            "gke_cluster", "Neither network policy enforcement nor GKE Dataplane V2 is enabled, so NetworkPolicy objects "
+            "would not be enforced. Whether any NetworkPolicy objects exist needs the Kubernetes API and is not assessed.",
+            "Without an enforcer every pod can reach every other pod.",
+            "Enable GKE Dataplane V2 (or network policy enforcement) and define NetworkPolicies.")
+def check_gke_network_policy(res):
+    p = res.properties
+    if p["autopilot"] or p["datapath"] == "ADVANCED_DATAPATH" or p["network_policy_enabled"]:
+        return CheckResult(Status.PASS)
+    if p["network_policy_enabled"] is None and not p["datapath"]:
+        return CheckResult(Status.UNKNOWN, "Network policy configuration was not returned")
+    return _gke_warn("No network policy enforcer (network policy off, Dataplane V2 not used)", res,
+                     ("network_policy_enabled", "datapath"), Severity.MEDIUM)
+
+
+@_gke_check("GCP-GKE-004", "GKE legacy ABAC is enabled", "Authentication", Severity.HIGH, "gke_cluster",
+            "Legacy attribute-based access control is enabled, which grants broad static permissions outside RBAC.",
+            "Legacy ABAC gives every authenticated user and service account in the cluster wide access.",
+            "Disable legacy ABAC and use RBAC.")
+def check_gke_abac(res):
+    v = res.properties["legacy_abac"]
+    if v is None:
+        return CheckResult(Status.UNKNOWN, "Legacy ABAC setting was not returned")
+    return CheckResult(Status.FAIL, "Legacy ABAC is enabled", evidence_for(res, "legacy_abac")) if v \
+        else CheckResult(Status.PASS)
+
+
+@_gke_check("GCP-GKE-005", "GKE legacy authentication is enabled", "Authentication", Severity.HIGH, "gke_cluster",
+            "Basic authentication (a static username and password) is configured (FAIL), or a client certificate is "
+            "issued (WARNING, Medium). Credential values are never stored.",
+            "Static credentials do not expire and are not tied to an IAM identity.",
+            "Remove basic authentication and client certificates; authenticate with IAM.")
+def check_gke_legacy_auth(res):
+    p = res.properties
+    if p["basic_auth"] is None:
+        return CheckResult(Status.UNKNOWN, "Master authentication settings were not returned")
+    if p["basic_auth"]:
+        return CheckResult(Status.FAIL, "Basic authentication is configured", evidence_for(res, "basic_auth"))
+    if p["client_certificate"]:
+        return _gke_warn("A client certificate is issued for the cluster", res, ("client_certificate",),
+                         Severity.MEDIUM, kind=FindingType.POTENTIAL)
+    return CheckResult(Status.PASS)
+
+
+@_gke_check("GCP-GKE-006", "GKE Workload Identity is not configured", "Workload Identity", Severity.MEDIUM, "gke_cluster",
+            "No workload pool is configured. Whether workloads actually use Workload Identity needs the Kubernetes API "
+            "and is not assessed. Autopilot always enables it.",
+            "Without Workload Identity, pods use the node's service account and can reach the metadata server.",
+            "Enable Workload Identity and bind Kubernetes service accounts to dedicated IAM service accounts.")
+def check_gke_workload_identity(res):
+    p = res.properties
+    if p["autopilot"]:
+        return CheckResult(Status.NOT_APPLICABLE, "Autopilot cluster: always enabled")
+    if p["workload_pool"] is None:
+        return CheckResult(Status.UNKNOWN, "Workload Identity configuration was not returned")
+    return CheckResult(Status.PASS) if p["workload_pool"] else _gke_warn(
+        "Workload Identity is not configured", res, ("workload_pool",), Severity.MEDIUM)
+
+
+def _pool_na(res):
+    if res.properties["autopilot"]:
+        return CheckResult(Status.NOT_APPLICABLE, "Autopilot: node configuration is managed by Google")
+    return None
+
+
+@_gke_check("GCP-GKE-007", "GKE node pool uses the default Compute Engine service account", "Workload Identity",
+            Severity.MEDIUM, "gke_node_pool",
+            "The node pool runs as the default Compute Engine service account, which typically holds the Editor role.",
+            "Every pod that can reach the node's credentials inherits the default account's broad access.",
+            "Create a minimal node service account (roles/container.defaultNodeServiceAccount) and use it for node pools.")
+def check_gke_pool_default_sa(res):
+    na = _pool_na(res)
+    if na:
+        return na
+    return _gke_warn(f"Node pool runs as {res.properties['service_account']}", res, ("service_account",),
+                     Severity.MEDIUM, kind=FindingType.POTENTIAL) if res.properties["default_sa"] else CheckResult(Status.PASS)
+
+
+@_gke_check("GCP-GKE-008", "GKE node pool has broad OAuth scopes", "Workload Identity", Severity.MEDIUM, "gke_node_pool",
+            "The node pool's OAuth scopes include cloud-platform or another broad scope. High only together with the "
+            "default service account and without the GKE metadata server; never a failure on its own, because IAM "
+            "still limits what the account can do.",
+            "Broad scopes let the node's credentials use every API the service account is allowed to.",
+            "Use the cloud-platform scope only with a minimal service account, or reduce the scopes.")
+def check_gke_pool_scopes(res):
+    na = _pool_na(res)
+    if na:
+        return na
+    p = res.properties
+    broad = [s for s in p["scopes"] if s in GKE_BROAD_SCOPES]
+    if not broad:
+        return CheckResult(Status.PASS)
+    high = FULL_ACCESS_SCOPE in broad and p["default_sa"] and p["metadata_mode"] != "GKE_METADATA"
+    return _gke_warn(f"Broad scope(s): {', '.join(s.rsplit('/', 1)[-1] for s in broad)}"
+                     + (" with the default service account and without the GKE metadata server" if high else ""),
+                     res, ("scopes", "service_account", "metadata_mode"),
+                     Severity.HIGH if high else Severity.MEDIUM, kind=FindingType.POTENTIAL)
+
+
+@_gke_check("GCP-GKE-009", "GKE Shielded GKE nodes disabled", "Node Security", Severity.LOW, "gke_cluster",
+            "Shielded GKE nodes are not enabled on the cluster. A hardening recommendation.",
+            "Shielded nodes give verifiable node identity and integrity, which makes node impersonation harder.",
+            "Enable Shielded GKE nodes.")
+def check_gke_shielded(res):
+    p = res.properties
+    if p["autopilot"]:
+        return CheckResult(Status.NOT_APPLICABLE, "Autopilot: always enabled")
+    if p["shielded_nodes"] is None:
+        return CheckResult(Status.UNKNOWN, "Shielded nodes setting was not returned")
+    return CheckResult(Status.PASS) if p["shielded_nodes"] else _gke_warn(
+        "Shielded GKE nodes are disabled", res, ("shielded_nodes",), Severity.LOW)
+
+
+@_gke_check("GCP-GKE-010", "GKE node pool does not use Container-Optimized OS", "Node Security", Severity.LOW,
+            "gke_node_pool", "The node image is not COS (for example Ubuntu). Ubuntu is supported; this is a hardening "
+            "recommendation. Windows node pools are not applicable.",
+            "Container-Optimized OS has a smaller, locked-down footprint with automatic updates.",
+            "Use the COS_CONTAINERD image unless the workload needs another.")
+def check_gke_pool_image(res):
+    na = _pool_na(res)
+    if na:
+        return na
+    image = res.properties["image_type"].upper()
+    if not image:
+        return CheckResult(Status.UNKNOWN, "Node image type was not returned")
+    if image.startswith("WINDOWS"):
+        return CheckResult(Status.NOT_APPLICABLE, "Windows node pool")
+    return CheckResult(Status.PASS) if image.startswith("COS") else _gke_warn(
+        f"Node image is {image}", res, ("image_type",), Severity.LOW)
+
+
+@_gke_check("GCP-GKE-011", "GKE node pool does not use the GKE metadata server", "Node Security", Severity.MEDIUM,
+            "gke_node_pool", "workloadMetadataConfig.mode is GCE_METADATA, so pods can read the node's metadata and "
+            "credentials. When the mode is not returned the result is UNKNOWN.",
+            "The GKE metadata server hides node credentials and instance metadata from pods.",
+            "Enable Workload Identity and set the node pool metadata mode to GKE_METADATA.")
+def check_gke_pool_metadata(res):
+    na = _pool_na(res)
+    if na:
+        return na
+    mode = res.properties["metadata_mode"]
+    if mode == "GKE_METADATA":
+        return CheckResult(Status.PASS)
+    if mode == "GCE_METADATA":
+        return _gke_warn("Node pool exposes the Compute Engine metadata server to pods", res, ("metadata_mode",),
+                         Severity.MEDIUM)
+    return CheckResult(Status.UNKNOWN, "The node pool metadata mode was not returned")
+
+
+@_gke_check("GCP-GKE-012", "GKE cluster is not enrolled in a release channel", "Lifecycle", Severity.LOW, "gke_cluster",
+            "No release channel. A hardening recommendation.",
+            "Release channels keep the control plane and nodes on supported, patched versions automatically.",
+            "Enroll the cluster in the REGULAR or STABLE release channel.")
+def check_gke_release_channel(res):
+    channel = res.properties["release_channel"]
+    if channel in ("RAPID", "REGULAR", "STABLE", "EXTENDED"):
+        return CheckResult(Status.PASS)
+    return _gke_warn("The cluster is not in a release channel", res, ("release_channel",), Severity.LOW)
+
+
+@_gke_check("GCP-GKE-013", "GKE node auto-upgrade or auto-repair disabled", "Lifecycle", Severity.LOW, "gke_node_pool",
+            "management.autoUpgrade or management.autoRepair is off on the node pool. A hardening recommendation.",
+            "Without auto-upgrade nodes fall behind on security patches; without auto-repair failed nodes linger.",
+            "Enable auto-upgrade and auto-repair on node pools.")
+def check_gke_pool_management(res):
+    na = _pool_na(res)
+    if na:
+        return na
+    p = res.properties
+    if p["auto_upgrade"] is None or p["auto_repair"] is None:
+        return CheckResult(Status.UNKNOWN, "Node pool management settings were not returned")
+    off = [n for n, v in (("auto-upgrade", p["auto_upgrade"]), ("auto-repair", p["auto_repair"])) if not v]
+    return _gke_warn(f"{' and '.join(off)} disabled", res, ("auto_upgrade", "auto_repair"), Severity.LOW) if off \
+        else CheckResult(Status.PASS)
+
+
+@register_check(
+    id="GCP-GKE-014", name="GKE version is no longer offered", category="GKE", subcategory="Lifecycle",
+    resource_types=("gke_cluster", "gke_node_pool"), severity=Severity.MEDIUM, confidence="MEDIUM",
+    description="The control-plane or node-pool minor version is not among the valid versions the GKE API offers for the "
+                "location (getServerConfig). Versions are compared by minor version. When the server configuration "
+                "cannot be read the result is UNKNOWN.",
+    why_it_matters="A version GKE no longer offers is at or near the end of support and stops receiving security patches.",
+    evidence_requirements="Cluster and node-pool versions; valid versions from container projects.locations.getServerConfig.",
+    remediation="Upgrade the control plane and node pools to a supported version, ideally through a release channel.")
+def check_gke_version(res):
+    p = res.properties
+    version = p["master_version"] if res.type == "gke_cluster" else p["version"]
+    if not version:
+        return CheckResult(Status.UNKNOWN, "The version was not returned")
+    cfg = p.get("server_config")
+    if cfg is None:
+        return CheckResult(Status.UNKNOWN, "Valid versions could not be read (getServerConfig)")
+    masters, nodes, channels = cfg
+    valid = list(masters) + [v for vs in channels.values() for v in vs] + (list(nodes) if res.type == "gke_node_pool" else [])
+    if not valid:
+        return CheckResult(Status.UNKNOWN, "The server configuration listed no valid versions")
+    if _minor(version) in {_minor(v) for v in valid}:
+        return CheckResult(Status.PASS)
+    return CheckResult(Status.WARNING, f"Version {version} (minor {_minor(version)}) is not among the versions GKE offers "
+                                       f"for this location", evidence_for(res, "master_version" if res.type == "gke_cluster"
+                                                                          else "version"),
+                       severity=Severity.MEDIUM, kind=FindingType.POTENTIAL, confidence="MEDIUM")
+
+
+@_gke_check("GCP-GKE-015", "GKE Binary Authorization is not enabled", "Supply Chain", Severity.LOW, "gke_cluster",
+            "Binary Authorization evaluation is disabled. The policy content is not read. A hardening recommendation.",
+            "Binary Authorization ensures only trusted, attested images are deployed.",
+            "Enable Binary Authorization with a project policy.")
+def check_gke_binauthz(res):
+    mode = res.properties["binary_authorization"]
+    if not mode:
+        return CheckResult(Status.UNKNOWN, "Binary Authorization setting was not returned")
+    if mode in ("DISABLED", "EVALUATION_MODE_UNSPECIFIED"):
+        return _gke_warn("Binary Authorization is not enabled", res, ("binary_authorization",), Severity.LOW)
+    return CheckResult(Status.PASS)
+
+
+@_gke_check("GCP-GKE-016", "GKE secrets are not encrypted with a customer-managed key", "Encryption", Severity.LOW,
+            "gke_cluster", "Application-layer secrets encryption (databaseEncryption) is not ENCRYPTED. Secrets are "
+            "still encrypted at rest by default; this is a hardening recommendation.",
+            "Application-layer encryption with a Cloud KMS key protects Kubernetes secrets in etcd with a key you control.",
+            "Enable application-layer secrets encryption with a Cloud KMS key.")
+def check_gke_secrets(res):
+    state = res.properties["secrets_encryption"]
+    if not state:
+        return CheckResult(Status.UNKNOWN, "Secrets encryption setting was not returned")
+    if state == "ENCRYPTED":
+        return CheckResult(Status.PASS)
+    return _gke_warn(f"Application-layer secrets encryption is {state}", res, ("secrets_encryption",), Severity.LOW)
+
+
+@_gke_check("GCP-GKE-017", "GKE logging or monitoring is disabled", "Logging and Monitoring", Severity.MEDIUM,
+            "gke_cluster", "The logging or monitoring service is 'none'. A hardening recommendation.",
+            "Without cluster logs and metrics, incidents cannot be detected or investigated.",
+            "Enable Cloud Logging and Cloud Monitoring for the cluster.")
+def check_gke_logging(res):
+    p = res.properties
+    if not p["logging_service"] and not p["monitoring_service"]:
+        return CheckResult(Status.UNKNOWN, "Logging and monitoring settings were not returned")
+    off = [n for n, v in (("logging", p["logging_service"]), ("monitoring", p["monitoring_service"])) if v == "none"]
+    return _gke_warn(f"Cluster {' and '.join(off)} disabled", res, ("logging_service", "monitoring_service"),
+                     Severity.MEDIUM) if off else CheckResult(Status.PASS)
+
+
+@_gke_check("GCP-GKE-018", "GKE security posture dashboard is disabled", "Security Posture", Severity.LOW, "gke_cluster",
+            "securityPostureConfig.mode is DISABLED. A hardening recommendation.",
+            "The security posture feature reports workload configuration and vulnerability issues.",
+            "Enable the security posture (BASIC or ENTERPRISE).")
+def check_gke_posture(res):
+    mode = res.properties["security_posture"]
+    if not mode or mode == "MODE_UNSPECIFIED":
+        return CheckResult(Status.UNKNOWN, "Security posture setting was not returned")
+    return _gke_warn("Security posture is disabled", res, ("security_posture",), Severity.LOW) if mode == "DISABLED" \
+        else CheckResult(Status.PASS)
+
+
+def _gke_extra_columns(p):
+    def yn(v):
+        return UNKNOWN if v is None else v
+    return [yn(p["autopilot"]), yn(p["private_endpoint"]),
+            UNKNOWN if p["authorized_networks"] is None else (", ".join(p["authorized_cidrs"]) or "Enabled (none listed)")
+            if p["authorized_networks"] else "Disabled",
+            p["datapath"] or UNKNOWN, p["release_channel"] or "None", yn(p["legacy_abac"]),
+            yn(p["client_certificate"]), p["binary_authorization"] or UNKNOWN, p["secrets_encryption"] or UNKNOWN,
+            yn(p["shielded_nodes"]), f"logging={p['logging_service'] or '?'}; monitoring={p['monitoring_service'] or '?'}",
+            p["security_posture"] or UNKNOWN, GKE_NOT_ASSESSED]
+
+
+def render_gke_node_pool(i, r, sev, st, cm):
+    p = r.properties
+
+    def yn(v):
+        return UNKNOWN if v is None else v
+    return [i, r.project, p["cluster"], p["pool"], r.location or "-", p["version"] or "-", p["image_type"] or "-",
+            p["service_account"], ", ".join(s.rsplit("/", 1)[-1] for s in p["scopes"]) or "-",
+            yn(p["secure_boot"]), p["metadata_mode"] or UNKNOWN, yn(p["auto_upgrade"]), yn(p["auto_repair"]),
+            sev, st, cm, ""]
+
+
+# ======================================================================
 # 9. SERVICE REGISTRY AND ROW RENDERERS
 # ======================================================================
 
@@ -3533,6 +5521,51 @@ CHECK_META = {
     "GCP-STORAGE-008": dict(docs=_G + "iam/docs/principal-identifiers"),
     # serverless, logging
     "GCP-RUN-001": dict(docs=_G + "run/docs/authenticating/public"),
+    # Phase 4, Integration 1
+    "GCP-IAM-017": dict(docs=_G + "asset-inventory/docs/searching-iam-policies"),
+    "GCP-NET-017": dict(docs=_G + "firewall/docs/firewall-policies-rule-eval-order"),
+    "GCP-ORG-001": dict(docs=_G + "resource-manager/docs/organization-policy/restricting-service-accounts",
+                        warning_kind=FindingType.HARDENING),
+    "GCP-ORG-002": dict(docs=_G + "compute/docs/ip-addresses/configure-static-external-ip-address",
+                        warning_kind=FindingType.HARDENING),
+    "GCP-ORG-003": dict(docs=_G + "storage/docs/public-access-prevention", warning_kind=FindingType.HARDENING),
+    "GCP-ORG-004": dict(docs=_G + "resource-manager/docs/organization-policy/restricting-domains",
+                        warning_kind=FindingType.HARDENING),
+    "GCP-ORG-005": dict(docs=_G + "compute/docs/oslogin/manage-oslogin-in-an-org", warning_kind=FindingType.HARDENING),
+    "GCP-ORG-006": dict(docs=_G + "sql/docs/mysql/connection-org-policy", warning_kind=FindingType.HARDENING),
+    "GCP-SQL-001": dict(docs=_G + "sql/docs/mysql/configure-ip"),
+    "GCP-SQL-002": dict(docs=_G + "sql/docs/mysql/authorize-networks"),
+    "GCP-SQL-003": dict(docs=_G + "sql/docs/mysql/configure-ssl-instance"),
+    "GCP-SQL-004": dict(docs=_G + "sql/docs/mysql/backup-recovery/backups", warning_kind=FindingType.HARDENING),
+    "GCP-SQL-005": dict(docs=_G + "sql/docs/mysql/backup-recovery/pitr", warning_kind=FindingType.HARDENING),
+    "GCP-SQL-006": dict(docs=_G + "sql/docs/mysql/deletion-protection", warning_kind=FindingType.HARDENING),
+    "GCP-SQL-007": dict(docs=_G + "sql/docs/mysql/flags"),
+    "GCP-SQL-008": dict(docs=_G + "sql/docs/postgres/flags", warning_kind=FindingType.HARDENING),
+    "GCP-SQL-009": dict(docs=_G + "sql/docs/sqlserver/flags"),
+    "GCP-SQL-010": dict(docs=_G + "sql/docs/mysql/iam-authentication", warning_kind=FindingType.HARDENING),
+    "GCP-SQL-011": dict(docs=_G + "sql/docs/mysql/cmek", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-001": dict(docs=_G + "kubernetes-engine/docs/concepts/network-isolation", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-002": dict(docs=_G + "kubernetes-engine/docs/how-to/authorized-networks"),
+    "GCP-GKE-003": dict(docs=_G + "kubernetes-engine/docs/how-to/network-policy", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-004": dict(docs=_G + "kubernetes-engine/docs/how-to/hardening-your-cluster"),
+    "GCP-GKE-005": dict(docs=_G + "kubernetes-engine/docs/how-to/hardening-your-cluster"),
+    "GCP-GKE-006": dict(docs=_G + "kubernetes-engine/docs/how-to/workload-identity", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-007": dict(docs=_G + "kubernetes-engine/docs/how-to/service-accounts", group_by="cluster"),
+    "GCP-GKE-008": dict(docs=_G + "kubernetes-engine/docs/how-to/access-scopes", group_by="cluster"),
+    "GCP-GKE-009": dict(docs=_G + "kubernetes-engine/docs/how-to/shielded-gke-nodes", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-010": dict(docs=_G + "kubernetes-engine/docs/concepts/node-images", warning_kind=FindingType.HARDENING,
+                        group_by="cluster"),
+    "GCP-GKE-011": dict(docs=_G + "kubernetes-engine/docs/how-to/protecting-cluster-metadata",
+                        warning_kind=FindingType.HARDENING, group_by="cluster"),
+    "GCP-GKE-012": dict(docs=_G + "kubernetes-engine/docs/concepts/release-channels", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-013": dict(docs=_G + "kubernetes-engine/docs/how-to/node-auto-upgrades", warning_kind=FindingType.HARDENING,
+                        group_by="cluster"),
+    "GCP-GKE-014": dict(docs=_G + "kubernetes-engine/versioning"),
+    "GCP-GKE-015": dict(docs=_G + "binary-authorization/docs/setting-up", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-016": dict(docs=_G + "kubernetes-engine/docs/how-to/encrypting-secrets", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-017": dict(docs=_G + "kubernetes-engine/docs/concepts/about-logs", warning_kind=FindingType.HARDENING),
+    "GCP-GKE-018": dict(docs=_G + "kubernetes-engine/docs/concepts/about-security-posture-dashboard",
+                        warning_kind=FindingType.HARDENING),
     "GCP-LOG-001": dict(docs=_G + "logging/docs/overview"),
     "GCP-LOG-002": dict(docs=_G + "monitoring/docs/monitoring-overview"),
 }
@@ -3659,7 +5692,8 @@ def render_firewall(i, r, sev, st, cm):
     return [i, r.project, r.name, p["network"], p["direction"], p["action"], p["priority"],
             ", ".join(peers) or "(none)", ", ".join(targets) or "All instances",
             _format_entries(p["allowed"] or p["denied"]), p["logging"], p["disabled"],
-            _applies_to(r), _exposure_label(r), sev, st, cm, ""]
+            _applies_to(r), _exposure_label(r), p.get("effective_verdict") or "-", p.get("effective_detail") or "-",
+            sev, st, cm, ""]
 
 
 def _applies_to(r):
@@ -3711,7 +5745,7 @@ def render_gke(i, r, sev, st, cm):
     return [i, r.project, r.name, r.location, p["status"], NOT_COLLECTED, p["nodes"],
             NOT_COLLECTED, NOT_COLLECTED, p["version"],
             _yes_no_unknown(p["private_nodes"]), _yes_no_unknown(p["network_policy"]),
-            UNKNOWN if pool is None else bool(pool), p["nodes"], p["status"], sev, st, cm, ""]
+            UNKNOWN if pool is None else bool(pool), p["nodes"], p["status"], sev, st, cm, ""] + _gke_extra_columns(p)
 
 
 def render_load_balancer(i, r, sev, st, cm):
@@ -3830,7 +5864,10 @@ SERVICES: Dict[str, ServiceSpec] = {s.key: s for s in [
     ServiceSpec("storage", "Cloud Storage", collect_storage, render_storage,
                 ("GCP-STORAGE-001", "GCP-STORAGE-002", "GCP-STORAGE-003", "GCP-STORAGE-004", "GCP-STORAGE-005",
                  "GCP-STORAGE-006", "GCP-STORAGE-007", "GCP-STORAGE-008")),
-    ServiceSpec("gke", "GKE", collect_gke, render_gke),
+    ServiceSpec("gke", "GKE", collect_gke, render_gke,
+                ("GCP-GKE-001", "GCP-GKE-002", "GCP-GKE-003", "GCP-GKE-004", "GCP-GKE-005", "GCP-GKE-006",
+                 "GCP-GKE-009", "GCP-GKE-012", "GCP-GKE-014", "GCP-GKE-015", "GCP-GKE-016", "GCP-GKE-017",
+                 "GCP-GKE-018")),
     ServiceSpec("load_balancers", "Load Balancers", collect_load_balancers, render_load_balancer,
                 ("GCP-NET-001", "GCP-NET-015")),
     ServiceSpec("logging_monitoring", "Logging/Monitoring", collect_logging_monitoring,
@@ -3859,6 +5896,17 @@ SERVICES: Dict[str, ServiceSpec] = {s.key: s for s in [
     ServiceSpec("disks", "Disks", collect_disks, render_disk, ("GCP-COMPUTE-010",)),
     ServiceSpec("snapshots_images", "Snapshots & Images", collect_snapshots_images, render_snapshot_image,
                 ("GCP-COMPUTE-011",)),
+    # Phase 4, Integration 1: effective controls, Cloud SQL and GKE depth
+    ServiceSpec("org_policies", "Org Policies", collect_org_policies, render_org_policy,
+                tuple(f"GCP-ORG-00{n}" for n in range(1, 7))),
+    ServiceSpec("public_iam_sweep", "Public IAM Sweep", collect_public_iam_sweep, render_public_binding,
+                ("GCP-IAM-017",)),
+    ServiceSpec("firewall_policies", "Firewall Policies", collect_firewall_policies, render_firewall_policy,
+                ("GCP-NET-017",)),
+    ServiceSpec("cloud_sql", "Cloud SQL", collect_cloud_sql, render_cloud_sql,
+                tuple(f"GCP-SQL-{n:03d}" for n in range(1, 12))),
+    ServiceSpec("gke_node_pools", "GKE Node Pools", collect_gke_node_pools, render_gke_node_pool,
+                ("GCP-GKE-007", "GCP-GKE-008", "GCP-GKE-010", "GCP-GKE-011", "GCP-GKE-013", "GCP-GKE-014")),
 ]}
 
 
@@ -3932,6 +5980,9 @@ def run_service(spec, project, credentials):
         run = ServiceRun(spec.key, resources=list(collection.resources))
         for n, res in enumerate(collection.resources, start=1):
             results = evaluate_resource(spec.checks, res)
+            for c, r in results:
+                _apply_effective_context(c, res, r)
+            _apply_org_context(results, project, credentials)
             severity, status, comment = summarize(results)
             run.rows.append(spec.render(n, res, severity, status, comment))
             run.findings += [build_finding(c, r, res) for c, r in results
@@ -3977,6 +6028,8 @@ def select_services(categories=None):
 def scan_project_detailed(project, credentials, service_workers=DEFAULT_SERVICE_WORKERS, categories=None):
     print("Auditing:", project)
     selected = select_services(categories)
+    if "org_policies" in selected:          # organization policy notes are only added when that service runs
+        _MEMO.get(("org_enabled", id(credentials), project), lambda: True)
     scan = ProjectScan(project)
     with ThreadPoolExecutor(max_workers=service_workers) as executor:
         future_map = {executor.submit(run_service, SERVICES[k], project, credentials): k for k in selected}
@@ -3999,7 +6052,9 @@ def scan_project(project, credentials):
 # Original per-service functions, kept so existing callers keep working.
 def _legacy_audit(key):
     def audit(project, credentials):
-        return run_service(SERVICES[key], project, credentials).rows
+        rows = run_service(SERVICES[key], project, credentials).rows
+        width = LAYOUTS[key].legacy_width
+        return [r[:width] if width and len(r) > width else r for r in rows]
     audit.__name__ = f"audit_{key}"
     return audit
 
@@ -4131,10 +6186,13 @@ RESOURCE_LABELS = {
     "compute_image": "image", "storage_bucket": "bucket", "iam_binding": "IAM binding",
     "iam_principal": "principal", "service_account": "service account", "service_account_key": "service account key",
     "forwarding_rule": "forwarding rule", "cloud_run_service": "Cloud Run service", "logging_api": "API",
-    "monitoring_api": "API"}
-GROUP_LABELS = {"network": "VPC"}
+    "monitoring_api": "API", "org_policy": "organization policy constraint", "cai_public_binding": "public IAM binding",
+    "cai_sweep": "public IAM sweep", "firewall_policy_rule": "firewall policy rule",
+    "cloud_sql_instance": "Cloud SQL instance", "gke_cluster": "GKE cluster", "gke_node_pool": "GKE node pool"}
+GROUP_LABELS = {"network": "VPC", "cluster": "GKE cluster"}
 # Pseudo-resources that describe policy entries or service state, not inventory.
-NON_INVENTORY_TYPES = ("iam_binding", "iam_principal", "logging_api", "monitoring_api")
+NON_INVENTORY_TYPES = ("iam_binding", "iam_principal", "logging_api", "monitoring_api", "org_policy",
+                       "cai_public_binding", "cai_sweep", "firewall_policy_rule")
 
 
 def _noun(rtype):
@@ -4254,7 +6312,8 @@ def build_register(scans, stats=None):
                            "keys": [], "group_key": "" if limitation else f.group_key, "group_prop": "",
                            "group_detail": "" if limitation else f.group_detail,
                            "total": 0, "detail": f.comment, "evidence": _evidence_text(f.evidence),
-                           "why": f.why_it_matters, "recommendation": f.recommendation, "docs": f.docs_url}
+                           "why": f.why_it_matters, "recommendation": f.recommendation, "docs": f.docs_url,
+                           "verdict": f.verdict}
                     if row["group_key"]:
                         row["group_prop"] = CHECKS[f.id].group_by or ""
                         row["total"] = run.group_totals.get((f.id, f.group_key), 0)
@@ -4401,7 +6460,8 @@ CONFIDENCE_WEIGHT = {"HIGH": 1.0, "MEDIUM": 0.8, "LOW": 0.5}
 EXPOSURE_BOOST = 1.25
 EXPOSURE_CHECKS = frozenset({
     "GCP-IAM-001", "GCP-IAM-014", "GCP-COMPUTE-001", "GCP-COMPUTE-011", "GCP-STORAGE-001", "GCP-STORAGE-002",
-    "GCP-NET-002", "GCP-NET-003", "GCP-NET-004", "GCP-NET-005", "GCP-NET-016", "GCP-RUN-001"})
+    "GCP-NET-002", "GCP-NET-003", "GCP-NET-004", "GCP-NET-005", "GCP-NET-016", "GCP-RUN-001",
+    "GCP-IAM-017", "GCP-NET-017", "GCP-SQL-002"})
 OBSERVATION_LIMIT = 5
 
 OBSERVATION_THEMES = {
@@ -4411,10 +6471,12 @@ OBSERVATION_THEMES = {
         why="Objects in these buckets may be readable or writable by anyone.",
         action="Remove public principals from the bucket policy or ACL and enforce public access prevention."),
     "internet-exposure": dict(
-        checks=("GCP-NET-002", "GCP-NET-003", "GCP-NET-004", "GCP-NET-005", "GCP-NET-016", "GCP-COMPUTE-001"),
+        checks=("GCP-NET-002", "GCP-NET-003", "GCP-NET-004", "GCP-NET-005", "GCP-NET-016", "GCP-COMPUTE-001",
+                "GCP-NET-017"),
         title="Virtual machines are exposed to the internet through firewall rules or external IP addresses",
         why="Open administrative, database or all-port access on an internet-facing VM is a common way in. "
-            "Reachability was not verified: rule priority, deny rules and hierarchical firewall policies are not evaluated.",
+            "Reachability was not verified: the effective firewall verdict is configuration analysis of the rules and "
+            "policies the API returned, not a connection test.",
         note="Confirmed means a permissive rule applies to a running VM with an external IP. Potential means it is "
              "permissive but no running, externally addressed VM matches it (for example the VM is stopped). ",
         action="Limit source ranges to known addresses, use Identity-Aware Proxy or a VPN for administration, and "
@@ -4458,6 +6520,46 @@ OBSERVATION_THEMES = {
         why="Missing platform protections and extra access paths such as project-wide SSH keys or the serial port widen "
             "what an attacker can do after reaching a VM.",
         action="Enable OS Login and Shielded VM features and disable access paths that are not needed."),
+    "public-resources": dict(
+        checks=("GCP-IAM-017",),
+        title="Other resources grant access to the public",
+        why="A public IAM binding lets anyone (or any Google account) use the role on the resource. The data comes from "
+            "Cloud Asset Inventory, which can be about 36 hours behind.",
+        action="Remove allUsers and allAuthenticatedUsers from resource policies unless public access is intended."),
+    "sql-exposure": dict(
+        checks=("GCP-SQL-001", "GCP-SQL-002", "GCP-SQL-003", "GCP-SQL-007", "GCP-SQL-009"),
+        title="Cloud SQL instances are exposed or accept weaker connections",
+        why="A public database endpoint with broad authorized networks or unencrypted connections widens who can try "
+            "to connect. Database authentication still applies.",
+        action="Prefer private IP or the Cloud SQL Auth Proxy, narrow authorized networks and require encrypted connections."),
+    "sql-hardening": dict(
+        checks=("GCP-SQL-004", "GCP-SQL-005", "GCP-SQL-006", "GCP-SQL-008", "GCP-SQL-010", "GCP-SQL-011"),
+        title="Cloud SQL instances lack recommended resilience and hardening settings",
+        why="Backups, point-in-time recovery, deletion protection, logging and IAM authentication limit the impact of "
+            "mistakes and attacks. They are recommendations, not vulnerabilities.",
+        action="Enable backups, point-in-time recovery and deletion protection, and use IAM database authentication."),
+    "gke-access": dict(
+        checks=("GCP-GKE-001", "GCP-GKE-002", "GCP-GKE-004", "GCP-GKE-005"),
+        title="GKE control planes are reachable broadly or allow legacy authentication",
+        why="A broadly reachable control plane or static credentials make stolen or guessed credentials more useful.",
+        action="Restrict the control plane with authorized networks or a private endpoint and remove legacy authentication."),
+    "gke-identity": dict(
+        checks=("GCP-GKE-006", "GCP-GKE-007", "GCP-GKE-008", "GCP-GKE-011"),
+        title="GKE workloads may inherit broad node credentials",
+        why="Without Workload Identity and the GKE metadata server, pods can use the node's service account and scopes.",
+        action="Enable Workload Identity, use minimal node service accounts and the GKE metadata server."),
+    "gke-hardening": dict(
+        checks=("GCP-GKE-003", "GCP-GKE-009", "GCP-GKE-010", "GCP-GKE-012", "GCP-GKE-013", "GCP-GKE-014",
+                "GCP-GKE-015", "GCP-GKE-016", "GCP-GKE-017", "GCP-GKE-018"),
+        title="GKE clusters lack recommended hardening and lifecycle settings",
+        why="Network policy enforcement, shielded nodes, release channels, supported versions and logging reduce the "
+            "attack surface and keep clusters patched.",
+        action="Enroll clusters in a release channel, enable auto-upgrade, shielded nodes and network policy enforcement."),
+    "org-policy": dict(
+        checks=tuple(f"GCP-ORG-00{n}" for n in range(1, 7)),
+        title="Preventive organization policies are not enforced where related exposure exists",
+        why="Organization policies stop risky configurations from being created. They do not fix existing resources.",
+        action="Enforce the listed constraints at the organization or folder, with exceptions where needed."),
     "network-hygiene": dict(
         checks=("GCP-NET-006", "GCP-NET-007", "GCP-NET-008", "GCP-NET-009", "GCP-NET-010", "GCP-NET-011",
                 "GCP-NET-012", "GCP-NET-013", "GCP-NET-014"),
@@ -4474,7 +6576,9 @@ def priority_score(row):
     """Deterministic priority of one register row (see the scoring rules above)."""
     score = (SEVERITY_WEIGHT[row["severity"]] * EVIDENCE_WEIGHT.get(row["type"], 0.1)
              * CONFIDENCE_WEIGHT.get(row["confidence"], 0.8))
-    if row["status"] == Status.FAIL and row["id"] in EXPOSURE_CHECKS:
+    # An effective verdict of BLOCKED (a higher rule denies the traffic) removes the exposure boost; the configured
+    # finding keeps its status and severity.
+    if row["status"] == Status.FAIL and row["id"] in EXPOSURE_CHECKS and row.get("verdict") != Verdict.BLOCKED:
         score *= EXPOSURE_BOOST
     return round(score, 2)
 
@@ -4581,10 +6685,12 @@ def build_observations(report):
         example = example if len(example) <= 220 else example[:217] + "..."
         limitations.append(f"{category}: {_plural(total, 'check result')} could not be completed "
                            f"({_plural(len(rows), 'check type')}). Example: {example}")
-    limitations.append("Firewall findings describe rule configuration and VM applicability. Effective reachability is "
-                       "not verified: priority, deny rules and hierarchical or network firewall policies are not evaluated.")
-    limitations.append("Organization policies and Google Workspace controls are not assessed, and dormancy results "
-                       "from Policy Analyzer are inferences from a bounded observation window.")
+    limitations.append("Firewall findings describe rule configuration and VM applicability. The effective verdict next "
+                       "to them is evaluated from the rules and policies the effective firewall API returned for running "
+                       "VMs with an external IP; it is configuration analysis, not tested reachability.")
+    limitations.append("Only the project's effective organization policy for 11 constraints is read (not folder or "
+                       "organization policies), Google Workspace controls are not assessed, and dormancy results from "
+                       "Policy Analyzer are inferences from a bounded observation window.")
 
     review = []
     if high:
@@ -4639,13 +6745,17 @@ TYPE_COLORS = {FindingType.CONFIRMED: ("F8D0D0", "8A1C1C"), FindingType.POTENTIA
                FindingType.LIMITATION: ("E6E0F0", "4B3F72")}
 CONFIDENCE_COLORS = {"HIGH": ("D6EFD8", "1E6B2F"), "MEDIUM": ("FDE9B8", "7A5200"), "LOW": ("ECEFF3", MUTED)}
 TECH_ORDER = ("iam", "iam_principals", "service_accounts", "service_account_keys",
-              "vpc", "firewall_rules", "subnets", "load_balancers",
-              "compute", "disks", "snapshots_images", "storage", "gke", "logging_monitoring")
+              "vpc", "firewall_rules", "firewall_policies", "subnets", "load_balancers",
+              "compute", "disks", "snapshots_images", "storage", "cloud_sql", "gke", "gke_node_pools",
+              "logging_monitoring", "org_policies")
 TAB_COLORS = {"summary": NAVY, "identity": "2F6DB5", "network": "1F8A70", "compute": "7B5EA7", "storage": "C77C0E",
               "platform": "5F6B7A"}
-_TAB_OF = {**dict.fromkeys(TECH_ORDER[:4], "identity"), **dict.fromkeys(TECH_ORDER[4:8], "network"),
-           **dict.fromkeys(TECH_ORDER[8:11], "compute"), "storage": "storage", "gke": "platform",
-           "logging_monitoring": "platform"}
+_TAB_OF = {**dict.fromkeys(("iam", "iam_principals", "service_accounts", "service_account_keys", "org_policies"),
+                            "identity"),
+           **dict.fromkeys(("vpc", "firewall_rules", "firewall_policies", "subnets", "load_balancers"), "network"),
+           **dict.fromkeys(("compute", "disks", "snapshots_images"), "compute"),
+           **dict.fromkeys(("storage", "cloud_sql"), "storage"),
+           **dict.fromkeys(("gke", "gke_node_pools", "logging_monitoring"), "platform")}
 _FIXED_WIDTH = {"s.no": 7, "#": 6, "project": 22, "severity": 15, "status": 15, "result": 14, "comment": 72,
                 "customer comment": 30, "detail": 62, "evidence": 56, "why it matters": 56, "recommendation": 56,
                 "documentation": 24, "finding": 44, "resource / scope": 36, "location(s)": 30, "finding type": 26,
@@ -4655,7 +6765,8 @@ _FIXED_WIDTH = {"s.no": 7, "#": 6, "project": 22, "severity": 15, "status": 15, 
                 "flagged results": 11}
 _WRAP_HEADERS = {"comment", "detail", "evidence", "why it matters", "recommendation", "finding", "resource / scope",
                  "location(s)", "cause", "roles", "conditional roles", "unassessed roles", "escalation paths",
-                 "sources / destinations", "protocols / ports", "applies to", "exposure", "service account"}
+                 "sources / destinations", "protocols / ports", "applies to", "exposure", "service account",
+                 "effective detail", "authorized networks", "oauth scopes", "values", "kubernetes-level controls"}
 _BOX = Border(*(Side(style="thin", color=GRID),) * 4)
 
 

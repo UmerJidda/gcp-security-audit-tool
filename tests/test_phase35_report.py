@@ -89,8 +89,9 @@ def test_executive_summary_is_first_and_scan_summary_is_second(built):
 def test_technical_sheets_are_grouped_logically_and_none_is_lost(built):
     names = built.wb.sheetnames
     assert names[3:] == ["IAM", "IAM Principals", "Service Accounts", "SA Keys", "VPC Networking", "Firewall Rules",
-                         "Subnets", "Load Balancers", "Compute Engine", "Disks", "Snapshots & Images", "Cloud Storage",
-                         "GKE", "Logging & Monitoring", "Other Services"]
+                         "Firewall Policies", "Subnets", "Load Balancers", "Compute Engine", "Disks", "Snapshots & Images",
+                         "Cloud Storage", "Cloud SQL", "GKE", "GKE Node Pools", "Logging & Monitoring", "Org Policies",
+                         "Other Services"]
     for original in ("IAM", "Compute Engine", "VPC Networking", "Cloud Storage", "GKE", "Load Balancers",
                      "Logging & Monitoring", "Other Services"):
         assert original in names                                                   # the original eight sheets keep their names
@@ -109,9 +110,9 @@ def test_overview_section(built):
     assert exec_kv(ws, "Project ID") == P
     assert exec_kv(ws, "Project name") == sample_estate.PROJECT_NAME
     assert exec_kv(ws, "Scan date and time (UTC)") == FIXED.replace(tzinfo=None)
-    assert exec_kv(ws, "Scanner version") == built.module.__version__ == "3.5.0"
+    assert exec_kv(ws, "Scanner version") == built.module.__version__ == "4.0.0"
     assert exec_kv(ws, "Scan status").startswith("Partial: 4 of ")
-    assert "Scanner v3.5.0" in ws["B3"].value and "2025-06-15 12:00 UTC" in ws["B3"].value
+    assert "Scanner v4.0.0" in ws["B3"].value and "2025-06-15 12:00 UTC" in ws["B3"].value
 
 
 def test_service_counts_match_the_scan_summary(built):
@@ -133,7 +134,8 @@ def test_resources_inventoried_excludes_policy_entries(built):
     entries = sum(r["Resource Assessments"] for r in summary)
     inventoried = exec_kv(ws, "Unique resources inventoried")
     iam_entries = sum(r["Resource Assessments"] for r in summary
-                      if r["Service"] in ("IAM", "IAM Principals", "Logging/Monitoring"))
+                      if r["Service"] in ("IAM", "IAM Principals", "Logging/Monitoring", "Org Policies",
+                                          "Public IAM Sweep", "Firewall Policies"))
     assert exec_kv(ws, "Resource assessments") == entries
     assert inventoried == entries - iam_entries and inventoried == sum(r["Resources Inventoried"] for r in summary) > 0
 
@@ -271,7 +273,7 @@ def test_scan_summary_columns_and_arithmetic(built):
                                         "Resource Assessments", "Detail", "Check Results", "Assessed", "Flagged Results",
                                         "Not Assessed", "Not Applicable", "Cause"]
     rows = table(ws)
-    assert len(rows) == 23
+    assert len(rows) == 28
     for r in rows:                                                                   # every check result is accounted for
         assert r["Check Results"] == r["Assessed"] + r["Not Assessed"] + r["Not Applicable"], r["Service"]
         assert r["Flagged Results"] <= r["Assessed"]
@@ -297,7 +299,7 @@ def test_excluded_categories_and_a_failed_service_are_shown_with_their_cause(tmp
     assert rows["Compute Engine"]["Result"] == "NOT_SCANNED" and rows["Compute Engine"]["Cause"] == "Excluded by --categories"
     assert rows["IAM"]["Result"] == "PARTIAL"
     ws = wb["Executive Summary"]
-    assert exec_kv(ws, "Services not scanned") == 21
+    assert exec_kv(ws, "Services not scanned") == 26
     assert exec_kv(ws, "Services assessed") == 2
     wb.close()
 
@@ -309,7 +311,7 @@ def test_an_interrupted_scan_is_reported_as_such(scanner):
     scan = scanner.scan_project_detailed("proj-a", object(), categories=["iam"])
     report = scanner.build_report([scan], [], ["proj-a", "proj-b"], FIXED, FIXED, interrupted=True)
     assert report.metrics["completion"] == "Interrupted (partial report)"
-    assert report.metrics["service_status"]["NOT_SCANNED"] == 22 + 1             # excluded services + the unstarted project
+    assert report.metrics["service_status"]["NOT_SCANNED"] == 27 + 1             # excluded services + the unstarted project
     rows = scanner.summary_rows([scan], ["proj-a", "proj-b"])
     assert rows[-1][:3] == ["proj-b", "(all services)", "NOT_SCANNED"] and rows[-1][-1] == "Interrupted"
 
@@ -485,7 +487,7 @@ def test_executive_summary_layout_is_safe_for_excel(built):
 
 def test_workbook_properties_and_reopening(built):
     assert built.wb.properties.title == "GCP Security Assessment"
-    assert built.wb.properties.creator == "gcp_audit.py v3.5.0"
+    assert built.wb.properties.creator == "gcp_audit.py v4.0.0"
     again = load_workbook(built.path)
     assert again.sheetnames == built.wb.sheetnames
     again.close()

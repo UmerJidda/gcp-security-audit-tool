@@ -87,16 +87,22 @@ def test_firewall_sheet_layout_and_findings(run_scan):
     sheet = sheets["Firewall Rules"]
     assert sheet[0] == ["S.No", "Project", "Rule", "Network", "Direction", "Action", "Priority",
                         "Sources / Destinations", "Targets", "Protocols / Ports", "Logging", "Disabled",
-                        "Applies To", "Exposure", "Severity", "Status", "Comment", "Customer Comment"]
+                        "Applies To", "Exposure", "Effective Verdict", "Effective Detail", "Severity", "Status",
+                        "Comment", "Customer Comment"]
     rows = by(sheet, 2)
-    NETWORK, SRC, TGT, PORTS, APPLIES, EXPOSURE, SEV, STATUS, COMMENT = 3, 7, 8, 9, 12, 13, 14, 15, 16
+    NETWORK, SRC, TGT, PORTS, APPLIES, EXPOSURE, SEV, STATUS, COMMENT = 3, 7, 8, 9, 12, 13, 16, 17, 18
+    VERDICT, DETAIL = 14, 15
 
     ssh = rows["default-allow-ssh"]
     assert ssh[NETWORK] == "default" and ssh[SRC] == "0.0.0.0/0" and ssh[TGT] == "All instances" and ssh[PORTS] == "tcp:22"
     assert ssh[APPLIES].startswith("4 VM(s), 3 running: ")                        # every VM in the network
     assert ssh[EXPOSURE] == "Applies to a running VM with an external IP"
     assert ssh[SEV:STATUS + 1] == ["HIGH", "FAIL"] and "SSH (port 22) is open to the internet" in ssh[COMMENT]
-    assert "Effective reachability is not verified" in ssh[COMMENT]               # never claims reachability
+    assert "Reachability is not verified" in ssh[COMMENT]                         # never claims reachability
+    # This estate returns no effective firewall data, so the configured rules are missing from the effective response:
+    # the verdict is UNCERTAIN (never BLOCKED by the implied deny) and the configured result is unchanged.
+    assert ssh[VERDICT] == "UNCERTAIN" and "does not include configured rule(s) default-allow-ssh" in ssh[DETAIL]
+    assert rows["allow-db"][VERDICT] == "NOT_APPLICABLE" and rows["internal"][VERDICT] == "-"
 
     rdp = rows["allow-rdp"]                                                         # target tag matches vm-win only
     assert rdp[TGT] == "tag:win" and rdp[APPLIES] == "1 VM(s), 1 running: vm-win"
@@ -137,7 +143,7 @@ def test_firewall_sheet_layout_and_findings(run_scan):
 def test_internet_open_rule_without_logging_is_reported(run_scan):
     sheets, _ = run_scan(one_project(firewalls=[firewall("open-http", allow=[("tcp", "80")], sources=["0.0.0.0/0"])]), *NET)
     row = by(sheets["Firewall Rules"], 2)["open-http"]
-    assert row[14:16] == ["LOW", "WARNING"] and "logging is disabled" in row[16]
+    assert row[16:18] == ["LOW", "WARNING"] and "logging is disabled" in row[18]
     assert row[12].startswith("2 VM(s)") and row[13] == "Applies to a running VM with an external IP"
 
 
@@ -145,7 +151,7 @@ def test_internet_open_rule_without_logging_is_reported(run_scan):
 def test_firewall_list_failure_is_visible(run_scan):
     sheets, _ = run_scan(net_estate(firewalls={P: forbidden("no compute.firewalls.list")}), *NET)
     row = sheets["Firewall Rules"][1]
-    assert row[15] == "ERROR" and "Permission denied" in row[16]
+    assert row[17] == "ERROR" and "Permission denied" in row[18]
     assert "No findings" not in str(sheets["Firewall Rules"])
     summary = {(r[0], r[1]): r for r in fakes.summary_table(sheets)}
     assert summary[(P, "Firewall Rules")][2] == "ERROR"
@@ -158,8 +164,9 @@ def test_unreadable_vm_inventory_means_applicability_is_not_assessed(run_scan):
     sheets, _ = run_scan(data, *NET)
     row = by(sheets["Firewall Rules"], 2)["ssh"]
     assert row[12] == "UNKNOWN" and row[13] == "Not assessed (VM inventory unavailable)"
-    assert row[15] == "WARNING" and "could not be read, so it is unknown whether any VM matches" in row[16]
-    assert row[14] == "MEDIUM"                                                     # never FAIL without applicability
+    assert row[17] == "WARNING" and "could not be read, so it is unknown whether any VM matches" in row[18]
+    assert row[16] == "MEDIUM"                                                     # never FAIL without applicability
+    assert row[14] == "-"                                       # no effective evaluation without the VM inventory
 
 
 # ======================================================================= networks, subnets, routes
@@ -537,8 +544,9 @@ def test_summary_sheets_come_first_and_technical_sheets_are_grouped(run_scan):
     names = list(sheets)
     assert names[:3] == ["Executive Summary", "Scan Summary", "Findings"]
     assert names[3:] == ["IAM", "IAM Principals", "Service Accounts", "SA Keys", "VPC Networking", "Firewall Rules",
-                         "Subnets", "Load Balancers", "Compute Engine", "Disks", "Snapshots & Images",
-                         "Cloud Storage", "GKE", "Logging & Monitoring", "Other Services"]
+                         "Firewall Policies", "Subnets", "Load Balancers", "Compute Engine", "Disks", "Snapshots & Images",
+                         "Cloud Storage", "Cloud SQL", "GKE", "GKE Node Pools", "Logging & Monitoring", "Org Policies",
+                         "Other Services"]
 
 
 def test_categories_can_exclude_phase3_sheets(run_scan):

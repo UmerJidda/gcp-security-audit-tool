@@ -226,14 +226,21 @@ def make_cloud_fakes(data):
                 raise v
             return iter(v)
 
+    from google.cloud import container_v1 as real_container
+
     class ClusterManager:
         def __init__(self, credentials=None): pass
         def list_clusters(self, parent=None, **kw):
+            _bind(real_container.ClusterManagerClient, "list_clusters", parent=parent, **kw)
             project = parent.split("/")[1]
             v = data["clusters"].get(project, [])
             if isinstance(v, Exception):
                 raise v
-            return NS(clusters=v)
+            return NS(clusters=v, missing_zones=list(data.get("gke_missing_zones", {}).get(project, [])))
+        def get_server_config(self, name=None, **kw):
+            _bind(real_container.ClusterManagerClient, "get_server_config", name=name, **kw)
+            location = name.split("/")[-1]
+            return _maybe_raise(data.get("gke_server_config", {}).get(location, real_container.ServerConfig()))
 
     class BigQuery:
         def __init__(self, project=None, credentials=None): self.project = project
@@ -348,3 +355,14 @@ def summary_table(sheets):
             break
         rows.append(row)
     return [r for r in rows if not str(r[0]).startswith("All services")]
+
+
+def workbook_rows(sheets, name):
+    """Data rows of a header-on-row-1 sheet as dicts (stops at the first empty row)."""
+    rows = sheets[name]
+    headers, out = rows[0], []
+    for row in rows[1:]:
+        if not row:
+            break
+        out.append({h: (row[i] if i < len(row) else None) for i, h in enumerate(headers)})
+    return out

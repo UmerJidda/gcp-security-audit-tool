@@ -7,7 +7,10 @@ from openpyxl import load_workbook
 import fakes
 from conftest import sections
 
-READ_ONLY_METHODS = {"list", "get", "getIamPolicy", "query"}   # query = Policy Analyzer activities.query (read)
+# query = Policy Analyzer activities.query; getEffectivePolicy, getEffectiveFirewalls and searchAllIamPolicies are
+# GET methods that compute or search policies (all verified as httpMethod GET in the discovery documents).
+READ_ONLY_METHODS = {"list", "get", "getIamPolicy", "query", "getEffectivePolicy", "getEffectiveFirewalls",
+                     "searchAllIamPolicies"}
 
 
 def test_default_workflow_prompts_for_key_path(scanner, data, tmp_path):
@@ -164,7 +167,9 @@ def test_legacy_entry_points_still_exist(scanner, data):
                    "scheduler", "tasks"]
     assert list(result)[:16] == legacy_keys                           # the original 16 keys, legacy order
     assert list(result)[16:] == ["iam_principals", "service_accounts", "service_account_keys", "firewall_rules",
-                                 "subnets", "disks", "snapshots_images"]
+                                 "subnets", "disks", "snapshots_images", "org_policies", "public_iam_sweep",
+                                 "firewall_policies", "cloud_sql", "gke_node_pools"]
+    assert all(len(r) == 19 for r in scanner.audit_gke("proj-a", object()))     # legacy GKE rows keep 19 columns
     assert result["iam"][0][1] == "proj-a"
     assert scanner.audit_storage("proj-a", object())[0][2] == "a-public"
 
@@ -178,8 +183,9 @@ def test_legacy_generate_excel_signature(scanner, data, tmp_path):
     # the 8 original sheets keep their names and order; the identity and Phase 3 sheets follow
     # without a report there is no Executive Summary or Findings sheet; the technical sheets are grouped
     assert wb.sheetnames == ["IAM", "IAM Principals", "Service Accounts", "SA Keys", "VPC Networking",
-                             "Firewall Rules", "Subnets", "Load Balancers", "Compute Engine", "Disks",
-                             "Snapshots & Images", "Cloud Storage", "GKE", "Logging & Monitoring", "Other Services"]
+                             "Firewall Rules", "Firewall Policies", "Subnets", "Load Balancers", "Compute Engine",
+                             "Disks", "Snapshots & Images", "Cloud Storage", "Cloud SQL", "GKE", "GKE Node Pools",
+                             "Logging & Monitoring", "Org Policies", "Other Services"]
     wb.close()
 
 

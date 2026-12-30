@@ -46,7 +46,7 @@ Options (all optional):
 | `--output FILE` | Report path (default `gcp_security_audit.xlsx`) |
 | `--key-file FILE` | Key path. Skips the interactive prompt |
 | `--projects ID[,ID...]` | Scan only these projects instead of discovering all |
-| `--categories KEY[,KEY...]` | Scan only these services: `iam, compute, vpc, storage, gke, load_balancers, logging_monitoring, cloud_functions, cloud_run, bigquery, pubsub, secret, artifact, dns, scheduler, tasks, iam_principals, service_accounts, service_account_keys, firewall_rules, subnets, disks, snapshots_images`. `iam` is the original IAM binding sheet. `vpc`, `compute` and `storage` keep their original sheets |
+| `--categories KEY[,KEY...]` | Scan only these services: `iam, compute, vpc, storage, gke, load_balancers, logging_monitoring, cloud_functions, cloud_run, bigquery, pubsub, secret, artifact, dns, scheduler, tasks, iam_principals, service_accounts, service_account_keys, firewall_rules, subnets, disks, snapshots_images, org_policies, public_iam_sweep, firewall_policies, cloud_sql, gke_node_pools`. `iam` is the original IAM binding sheet. `vpc`, `compute` and `storage` keep their original sheets |
 | `--allowed-domains D[,D...]` | Identity domains treated as internal. Users, groups and domains outside the list are flagged (GCP-IAM-008, GCP-IAM-015, GCP-STORAGE-008). Personal Gmail accounts are always flagged. Without this option, other domains are not assessed |
 | `--workers N` | Projects scanned in parallel (default 10) |
 | `--service-workers N` | Services scanned in parallel per project (default 6) |
@@ -63,7 +63,7 @@ A service account JSON key is the only supported credential. The key is read fro
 
 ## Required permissions
 
-The scanner only calls list and get methods. Grant the service account read-only access on each project to scan. `roles/viewer` plus `roles/iam.securityReviewer` is a practical starting point. The calls used are:
+The scanner only calls read methods (list, get, getIamPolicy, query, and the read-only Phase 4 methods getEffectivePolicy, getEffectiveFirewalls and searchAllIamPolicies, all HTTP GET). It performs no remediation and changes nothing. Grant the service account read-only access on each project to scan. `roles/viewer` plus `roles/iam.securityReviewer` is a practical starting point. The calls used are:
 
 - Resource Manager: list projects (names included), get a project (for `--projects`), get the project IAM policy
 - Compute: list instances, networks, subnetworks, firewall rules, routes, disks, snapshots, images and forwarding rules; get the project (its common instance metadata); get the IAM policy of snapshots and images
@@ -74,6 +74,12 @@ The scanner only calls list and get methods. Grant the service account read-only
 - Cloud DNS, Cloud Functions, Artifact Registry, Cloud Scheduler, Cloud Tasks (list)
 - Cloud Run: list services, get each service's IAM policy (`run.services.getIamPolicy`), and the project IAM policy for inherited invoker grants
 - Service Usage: list enabled services
+- Phase 4. All of these are HTTP GET methods (checked in the discovery documents). Permissions are from Google's reference pages unless marked unverified:
+  - Cloud Asset Inventory: `searchAllIamPolicies` needs `cloudasset.assets.searchAllIamPolicies` (and `serviceusage.services.use`). The Cloud Asset API must be enabled
+  - Organization Policy: `projects.policies.getEffectivePolicy` needs `orgpolicy.policies.get`. `projects.policies.list` and `projects.constraints.list` are also read; their permissions (assumed `orgpolicy.policies.list` and `orgpolicy.constraints.list`) are unverified. The Organization Policy API must be enabled
+  - Compute: `instances.getEffectiveFirewalls` needs `compute.instances.getEffectiveFirewalls`. The network list (already read) supplies the enforcement order
+  - Cloud SQL Admin: `instances.list` needs `cloudsql.instances.list`. `flags.list` needs no permission. The Cloud SQL Admin API must be enabled
+  - GKE: `clusters.list` needs `container.clusters.list`. `getServerConfig` is also read; its permission is unverified (Google's reference page does not state it)
 - Policy Analyzer (dormant accounts and unused keys, optional): query last-authentication activity. Needs the Policy Analyzer API enabled and the `policyanalyzer.*LastAuthenticationActivities.query` permissions (for example `roles/policyanalyzer.activityAnalysisViewer`). If it is unavailable, the rest of the scan is unaffected
 
 **Organization-level custom roles.** A project IAM policy can reference custom roles that are defined on the organization. Reading such a role needs `iam.roles.get` on the organization, which a project-scoped key usually lacks. The scanner then reports that role's permissions as *not assessed*, names the role, its scope (`organization-level custom role organizations/123/roles/x`) and the missing permission when the API names it. It never treats an unreadable role as harmless, and it still reports everything it can establish from the roles it can read.
@@ -92,11 +98,11 @@ Sheets, in order:
 | `Scan Summary` | What was scanned, what each service produced, and why anything is incomplete |
 | `Findings` | One register of every finding with type, confidence, evidence, why it matters, remediation and a documentation link |
 | `IAM`, `IAM Principals`, `Service Accounts`, `SA Keys` | Identity |
-| `VPC Networking`, `Firewall Rules`, `Subnets`, `Load Balancers` | Network |
 | `Compute Engine`, `Disks`, `Snapshots & Images` | Compute |
-| `Cloud Storage`, `GKE`, `Logging & Monitoring`, `Other Services` | Storage and platform services |
+| `VPC Networking`, `Firewall Rules`, `Firewall Policies`, `Subnets`, `Load Balancers` | Network (Firewall Policies: Phase 4) |
+| `Cloud Storage`, `Cloud SQL`, `GKE`, `GKE Node Pools`, `Logging & Monitoring`, `Org Policies`, `Other Services` | Storage and platform services (Cloud SQL, GKE Node Pools, Org Policies: Phase 4; the Cloud Asset Inventory sweep is a section at the end of Other Services) |
 
-The original eight sheets (`IAM`, `Compute Engine`, `VPC Networking`, `Cloud Storage`, `GKE`, `Load Balancers`, `Logging & Monitoring`, `Other Services`) keep their names and column layouts. Their order changed so that related sheets sit together.
+The original eight sheets (`IAM`, `Compute Engine`, `VPC Networking`, `Cloud Storage`, `GKE`, `Load Balancers`, `Logging & Monitoring`, `Other Services`) keep their names and column layouts. Their order changed so that related sheets sit together. Phase 4 appends 13 cluster columns to the GKE sheet **after** `Customer Comment`; the first 19 columns keep their names and positions, and `audit_gke()` still returns 19 columns. Firewall Rules (a Phase 3 sheet) gained `Effective Verdict` and `Effective Detail` after `Exposure`. Other Services gained one section at the end. The counting definitions on the Executive Summary and Scan Summary are unchanged; organization policy rows, firewall policy rules and Cloud Asset Inventory bindings are assessment entries, not inventory.
 
 ### Executive Summary
 
@@ -156,7 +162,7 @@ A firewall finding separates three questions:
 
 1. **Permissive configuration**: the rule allows traffic from `0.0.0.0/0` or `::/0` on a sensitive or unusual port.
 2. **Applicability**: which VMs the rule applies to, matched by network and by target tag or target service account. Each rule shows `Applies To` and `Exposure`.
-3. **Reachability**: not established. Rule priority, deny rules and hierarchical or network firewall policies are not evaluated, and the scanner does not build an effective-firewall model.
+3. **Effective verdict** (Phase 4): how rule priority, deny rules and hierarchical, system and network firewall policies resolve the traffic, from `instances.getEffectiveFirewalls`. Reported next to the configured result without changing it (see below). Reachability is still not established.
 
 | Exposure | Status | Severity |
 |---|---|---|
@@ -166,6 +172,69 @@ A firewall finding separates three questions:
 | VM inventory could not be read | `WARNING`, low confidence | one step lower |
 
 Port severity when exposed: SSH, RDP and database or data-store ports (PostgreSQL, MySQL, MongoDB, Redis and others) are `HIGH`; MQTT, FTP and a few cleartext services are `MEDIUM`; rules that open every protocol or port are `CRITICAL`; custom application ports are `MEDIUM` (`HIGH` for wide ranges) and reported as potential risk because the service behind them is unknown. HTTP and HTTPS (80/443) are not reported as a weakness.
+
+### Effective firewall verdicts (Phase 4)
+
+For each running VM with an external IP, the scanner reads `instances.getEffectiveFirewalls` once per network interface. The response holds the VPC firewall rules and the firewall policies that apply to the interface, each with a type (Google documents `HIERARCHY`, `NETWORK`, `NETWORK_REGIONAL`, `SYSTEM_GLOBAL` and `SYSTEM_REGIONAL`). It is the only read-only method that also returns system policies. The verdict is evaluated in Google's documented order, which depends on the network's `networkFirewallPolicyEnforcementOrder`:
+
+| `AFTER_CLASSIC_FIREWALL` (default) | `BEFORE_CLASSIC_FIREWALL` |
+|---|---|
+| 1. Hierarchical policies | 1. Hierarchical policies |
+| 2. Regional system policies | 2. Regional system policies |
+| 3. VPC firewall rules | 3. Global network policy |
+| 4. Global network policy | 4. Regional network policies |
+| 5. Regional network policies | 5. VPC firewall rules |
+| 6. Implied ingress deny | 6. Implied ingress deny |
+
+Within a tier, rules are taken by priority. A VPC deny wins over an allow at equal priority. `goto_next` continues to the next tier. Ports are tracked as ranges, so a deny on 22 followed by an allow-all leaves the other ports allowed. IPv4 (`0.0.0.0/0`) and IPv6 (`::/0`) are evaluated separately.
+
+| Verdict | Meaning |
+|---|---|
+| `ALLOWED` | A fully evaluated rule allows internet traffic on at least one port the configured rule opens |
+| `BLOCKED` | Every such port is denied, or falls to the implied deny |
+| `UNCERTAIN` | The outcome could not be established. Causes: a rule matches by FQDN, geolocation, address group, threat intelligence or secure tag; a source covers only part of the internet; several policies in one tier have no documented order between them (for example two hierarchical policies, since the response does not say which is the organization's); a policy type with no documented place in the order (`SYSTEM_GLOBAL`, unknown types); `apply_security_profile_group`; or the configured rule is missing from the effective response |
+| `NOT_EVALUATED` | The effective read failed (permission, API error), the network list could not be read, or the enforcement order is not recognised. The service is marked `PARTIAL` with the cause |
+| `NOT_APPLICABLE` | No running VM with an external IP is affected |
+
+The verdict is shown in `Effective Verdict` and `Effective Detail` on the Firewall Rules sheet, and in `Why It Matters` on the Findings sheet for GCP-NET-002/003/004/005/016 and GCP-COMPUTE-001. **It never changes the configured finding's status, severity or comment.** A `BLOCKED` verdict only removes the exposure boost from the executive priority score. GCP-NET-017 reports firewall *policy* rules (hierarchical, system or network) that allow internet ingress to administrative, database or all ports; they appear on the Firewall Policies sheet. Policy rules are only visible when they apply to a running VM with an external IP. None of this is a reachability test.
+
+### Effective Organization Policy (Phase 4)
+
+For 11 constraints the scanner reads the project's effective policy (`projects.policies.getEffectivePolicy`), lists the policies set on the project itself (`projects.policies.list`) and lists the available constraints with their defaults (`projects.constraints.list`). All 11 appear on the Org Policies sheet with the effective state (`ENFORCED`, `NOT_ENFORCED`, `ALLOW_ALL`, `DENY_ALL`, `RESTRICTED`, `UNSET`, `CONDITIONAL`, `RESET`, `DENIED`, `UNSUPPORTED`, `UNKNOWN`), the source (`Set on this project`, `Inherited (the originating policy is not identified)` or `Not set`), the values and the constraint default. The effective result does not say which folder or organization set a rule, and the scanner never claims to know.
+
+Findings are generated for six constraints only, each a LOW hardening recommendation, and only when the constraint is not enforced *and* the related exposure was observed:
+
+| ID | Constraint | Related exposure |
+|---|---|---|
+| GCP-ORG-001 | `iam.disableServiceAccountKeyCreation` | user-managed service account keys exist |
+| GCP-ORG-002 | `compute.vmExternalIpAccess` | VMs with external IPs exist |
+| GCP-ORG-003 | `storage.publicAccessPrevention` | buckets without bucket-level prevention |
+| GCP-ORG-004 | `iam.allowedPolicyMemberDomains` | public or external principals in the project policy |
+| GCP-ORG-005 | `compute.requireOsLogin` | VMs without OS Login |
+| GCP-ORG-006 | `sql.restrictPublicIp` | Cloud SQL instances with a public IP |
+
+The other five (`compute.skipDefaultNetworkCreation`, `iam.automaticIamGrantsForDefaultServiceAccounts`, `compute.requireShieldedVm`, `compute.disableSerialPortAccess`, `gcp.resourceLocations`) are reported for context only. `gcp.resourceLocations` shows its state and values; resource locations are not checked against it. An enforced constraint is noted on related findings (for example GCP-COMPUTE-005) as governing new or changed resources. That note never changes the finding, because enforcement does not prove that existing resources comply.
+
+### Cloud Asset Inventory public IAM sweep (GCP-IAM-017)
+
+`searchAllIamPolicies` is called with `scope=projects/<id>` and the queries `policy:allUsers` and `policy:allAuthenticatedUsers`, reading every page. Each binding is then checked for an exact public principal, because the server matches text, including conditions. Resource types that already have a direct check (project, bucket, service account, snapshot, image, Cloud Run service) are counted but not reported again. Severity follows the role:
+
+| Role | Unconditional | Conditional |
+|---|---|---|
+| Administrative, impersonation or secret access (owner, editor, `*.admin`, secret accessor, KMS decrypt, token creator; custom roles with `setIamPolicy`, wildcards or impersonation permissions) | `FAIL` CRITICAL | `WARNING` MEDIUM |
+| Known data roles (BigQuery data viewer/editor, Pub/Sub subscriber/publisher, Artifact Registry reader/writer, ...) | `FAIL` HIGH | `WARNING` MEDIUM |
+| Metadata-only or intentionally public roles (viewers, invoker roles) | `WARNING` MEDIUM | `WARNING` MEDIUM |
+| Unknown roles, or custom roles whose definition cannot be read | `WARNING` MEDIUM, confidence LOW | `WARNING` MEDIUM |
+
+Every result says that Cloud Asset Inventory IAM data can lag the live policy by about 36 hours (documented). The sweep is project scope only. Inherited folder and organization policies are not expanded, so it is not organization-wide coverage.
+
+### Cloud SQL (Phase 4)
+
+`sqladmin` `instances.list` (all pages) supplies the configuration, and `flags.list` per database version decides whether a flag exists for that engine. Only an explicitly permissive setting is a `FAIL`: an authorized network of `0.0.0.0/0` on a public IP (GCP-SQL-002, HIGH). A public IP is MEDIUM with authorized networks and an observation without them, since only the Auth Proxy can connect then. Connections that may be unencrypted are MEDIUM on a public IP and LOW on private IP. Backups, point-in-time recovery, deletion protection, PostgreSQL connection logging, IAM database authentication and CMEK are LOW hardening recommendations. Database flags that are not set on the instance are `UNKNOWN`, because the API does not return defaults. A stopped instance (activation policy `NEVER`) is reported one severity step lower. Read replicas are `NOT_APPLICABLE` for backup checks.
+
+### GKE (Phase 4)
+
+GKE is now assessed from the control-plane API only (`clusters.list` and `getServerConfig`). Kubernetes RBAC, workloads, NetworkPolicy objects and pod security need the Kubernetes API. The GKE sheet says so in `Kubernetes-Level Controls`, and those controls are never reported as `PASS`. `missing_zones` from the list call marks both GKE services `PARTIAL`. `FAIL` is limited to explicit insecure settings: legacy ABAC (HIGH), basic authentication (HIGH) and an authorized network of `0.0.0.0/0` (MEDIUM, because the API still authenticates). Broad node scopes are at most a HIGH warning, and only with the default service account and without the GKE metadata server. Everything else is a MEDIUM potential risk or a LOW/MEDIUM hardening recommendation. Version support compares the minor version with the versions `getServerConfig` offers for the location. If that call fails the result is `UNKNOWN`. Autopilot clusters are `NOT_APPLICABLE` for settings Google manages.
 
 ### Compute: VM state and external IPs
 
@@ -274,8 +343,38 @@ Severity is the highest the check can report; the actual severity depends on con
 | GCP-RUN-001 | Cloud Run service reachable from the internet: ingress `all` combined with the invoker policy (FAIL only when `allUsers` can invoke; see above) | HIGH |
 | GCP-LOG-001 | Cloud Logging API enabled | MEDIUM |
 | GCP-LOG-002 | Cloud Monitoring API enabled | LOW |
+| GCP-IAM-017 | Public principal in a resource IAM policy (Cloud Asset Inventory, non-covered types) | role-aware: CRITICAL / HIGH / MEDIUM |
+| GCP-NET-017 | Firewall policy rule allows internet ingress to administrative, database or all ports | HIGH (CRITICAL for all ports) |
+| GCP-ORG-001..006 | Preventive organization policy not enforced where the related exposure exists (see above) | LOW, hardening |
+| GCP-SQL-001 | Cloud SQL public IPv4 | MEDIUM (LOW observation without authorized networks) |
+| GCP-SQL-002 | Authorized network `0.0.0.0/0` (FAIL) or a very broad public range | HIGH / MEDIUM |
+| GCP-SQL-003 | Unencrypted connections allowed | MEDIUM public / LOW private |
+| GCP-SQL-004..006 | Backups, point-in-time recovery, deletion protection | LOW, hardening |
+| GCP-SQL-007 | MySQL `local_infile` on | MEDIUM |
+| GCP-SQL-008 | PostgreSQL `log_connections` / `log_disconnections` off | LOW, hardening |
+| GCP-SQL-009 | SQL Server `cross db ownership chaining` / `contained database authentication` on | MEDIUM |
+| GCP-SQL-010 | IAM database authentication not enabled | LOW, hardening |
+| GCP-SQL-011 | No customer-managed encryption key | LOW, hardening |
+| GCP-GKE-001 | Public control-plane endpoint | LOW, hardening |
+| GCP-GKE-002 | Authorized networks off (WARNING) or `0.0.0.0/0` (FAIL) | MEDIUM |
+| GCP-GKE-003 | No network policy enforcer (network policy or Dataplane V2) | MEDIUM, hardening |
+| GCP-GKE-004 | Legacy ABAC enabled | HIGH |
+| GCP-GKE-005 | Basic authentication (FAIL, HIGH) or client certificate issued (WARNING, MEDIUM) | HIGH / MEDIUM |
+| GCP-GKE-006 | Workload Identity not configured | MEDIUM, hardening |
+| GCP-GKE-007 | Node pool uses the default Compute Engine service account | MEDIUM |
+| GCP-GKE-008 | Node pool broad OAuth scopes | MEDIUM (HIGH with default SA and no GKE metadata server) |
+| GCP-GKE-009 | Shielded GKE nodes off | LOW, hardening |
+| GCP-GKE-010 | Node image not Container-Optimized OS | LOW, hardening |
+| GCP-GKE-011 | GKE metadata server not used | MEDIUM, hardening |
+| GCP-GKE-012 | No release channel | LOW, hardening |
+| GCP-GKE-013 | Node auto-upgrade or auto-repair off | LOW, hardening |
+| GCP-GKE-014 | Control-plane or node version no longer offered (`getServerConfig`) | MEDIUM |
+| GCP-GKE-015 | Binary Authorization not enabled | LOW, hardening |
+| GCP-GKE-016 | Application-layer secrets encryption off | LOW, hardening |
+| GCP-GKE-017 | Logging or monitoring disabled | MEDIUM, hardening |
+| GCP-GKE-018 | Security posture disabled | LOW, hardening |
 
-Every check has an ID, description, evidence requirements, remediation and a documentation link. GKE, BigQuery, Pub/Sub, Secret Manager, DNS, Functions, Artifact Registry, Scheduler and Tasks are inventory only for now.
+Every check has an ID, description, evidence requirements, remediation and a documentation link. BigQuery, Pub/Sub, Secret Manager, DNS, Functions, Artifact Registry, Scheduler and Tasks are inventory only for now.
 
 Documentation links point to `cloud.google.com` pages and were checked to resolve. Section anchors (the part after `#`) cannot be checked that way.
 
@@ -296,6 +395,13 @@ Policy Analyzer results (GCP-IAM-013, GCP-IAM-016) are qualified on purpose. The
 ---
 
 ## History of changes to behaviour
+
+**v4.0.0: Phase 4, Integration 1 (effective controls, Cloud SQL, GKE)**
+
+- 37 new checks (91 in total): GCP-IAM-017, GCP-NET-017, GCP-ORG-001..006, GCP-SQL-001..011, GCP-GKE-001..018. Five new services and four new sheets (Firewall Policies, Cloud SQL, GKE Node Pools, Org Policies), plus a Cloud Asset Inventory section in Other Services.
+- Firewall Rules shows an effective verdict next to every internet-open rule; configured results are unchanged. Wording of the firewall comments changed from "priority, deny rules and firewall policies are not evaluated" to "the effective verdict ... is reported separately".
+- GKE is no longer inventory only. GKE rows may now be WARNING or FAIL. Cluster status is written as its name (`RUNNING`) instead of an enum number.
+- Compute and network library calls and the new GKE calls now go through the shared retry and `--rate-limit` path.
 
 **Phase 3.5 final refinement (Cloud Run, counts, priorities)**
 
@@ -341,11 +447,15 @@ Policy Analyzer results (GCP-IAM-013, GCP-IAM-016) are qualified on purpose. The
 
 ## Limitations and known issues
 
-**Validation.** The scanner has been tested with mocked API responses and checked against Google's published schemas and the client libraries' types. The earlier phases were also run once against a real project by the project owner. The Phase 3.5 changes, including the Cloud Run invoker-policy reads, have not been run against a live project, and the workbook has not been opened in Microsoft Excel. Regression tests use a sanitized, invented estate that reproduces the patterns of the first live run; they are not recordings of live responses.
+**Validation.** The scanner has been tested with mocked API responses and checked against Google's published schemas and the client libraries' types. The earlier phases were also run once against a real project by the project owner. The Phase 3.5 changes, including the Cloud Run invoker-policy reads, and all Phase 4 Integration 1 reads (effective firewalls, organization policy, Cloud Asset Inventory, Cloud SQL, GKE) have not been run against a live project, and the workbook has not been opened in Microsoft Excel. Regression tests use a sanitized, invented estate that reproduces the patterns of the first live run; they are not recordings of live responses.
 
 **Firewalls and networking**
 
-- Reachability is never confirmed. Rule priority, deny rules, hierarchical firewall policies, network firewall policies, Cloud Armor and Cloud NAT are not evaluated, so a flagged rule may be blocked in practice and an unflagged resource may still be reachable. A rule with no source specified is not treated as open to the internet.
+- Reachability is never confirmed. The effective verdict covers the rules and policies `instances.getEffectiveFirewalls` returns for running VMs with an external IP; Cloud Armor, Cloud NAT, load balancer paths, routes and the VM's own firewall are not evaluated. Verdicts rely on Google's documented evaluation order and were tested only against synthetic responses. Hierarchical policies are treated as unordered (the response does not identify organization vs folder). `SYSTEM_GLOBAL` and unknown policy types make affected traffic `UNCERTAIN`. A rule with no source specified is not treated as open to the internet.
+- Organization policy: only the project's effective policy for 11 constraints is read. The response shape for an unset constraint and the `policies.list` / `constraints.list` permissions are documented assumptions, not observed. Conditional organization policies are reported as `CONDITIONAL` and not evaluated.
+- Cloud Asset Inventory: project scope only, data up to about 36 hours old. Role classes come from a built-in table; roles not in it are capped at MEDIUM.
+- Cloud SQL: flag names were taken from Google's flag documentation and checked against `flags.list` at scan time; database flags that are not set are `UNKNOWN`. End-of-life versions are not assessed.
+- GKE: RBAC, workloads, NetworkPolicy objects and runtime state are not assessed (no Kubernetes API access). Version support is a minor-version comparison against `getServerConfig`, whose permission is unverified.
 - Applicability is matched by network, target tag and target service account. Instances in other projects that use a shared VPC network are matched only if they are listed in the scanned project.
 - Only custom default routes (0.0.0.0/0, ::/0) with a non-gateway next hop are reported. Peering is checked for state and cross-project peers, not for the routes exchanged.
 - Instance templates, managed instance groups, machine images, Cloud NAT, Cloud VPN/Interconnect, Private Service Connect, DNS policies and SSL policies are not assessed.

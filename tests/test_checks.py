@@ -14,7 +14,7 @@ def check(scanner, check_id, resource):
 
 
 def test_registry_metadata_is_complete(scanner):
-    assert len(scanner.CHECKS) == 54      # 8 (Phase 1) + 14 (Phase 2, IAM) + 32 (Phase 3)
+    assert len(scanner.CHECKS) == 91      # 8 (Phase 1) + 14 (Phase 2, IAM) + 32 (Phase 3) + 37 (Phase 4, Integration 1)
     for c in scanner.CHECKS.values():
         assert c.docs.startswith("https://cloud.google.com/"), c.id
         assert c.warning_kind in scanner.FindingType.ALL, c.id
